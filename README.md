@@ -2,7 +2,7 @@
 
 基于 **yt-dlp + PySide6** 的本地桌面下载器，支持 YouTube、Bilibili、TikTok 的单条与批量媒体下载。提供图形界面（GUI）和命令行（CLI），下载结果保存在本机。
 
-> **版本说明（2026-12-19）**　最新**已发布安装包**为 [v1.4.0](https://github.com/Jqsfree/youtube_down/releases/tag/v1.4.0)。v1.5.0 至 v1.5.2 为草稿。源码 **v1.6.0** 尚未正式发布，安装包以 Releases 为准。
+> **版本说明（2026-12-19）**　最新**已发布安装包**为 [v1.4.0](https://github.com/Jqsfree/youtube_down/releases/tag/v1.4.0)。v1.5.0 至 v1.5.2 为草稿。源码 **v1.6.1** 尚未正式发布，安装包以 Releases 为准。
 
 ## 下载与支持范围
 
