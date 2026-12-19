@@ -151,7 +151,7 @@ Keep downloader function exports and YoutubeDownloader public methods as compati
 
 ## Batch execution core
 
-`batch_runner.BatchRunner` is the standalone Python runner. `BatchRunnerCore` has no constructor so the QThread adapter can inherit its business methods without duplicate QObject initialization; worker.py initializes it explicitly and maps callbacks to existing signals. CLI uses the same CompletionPool and direct-item core entry, keeping its existing best/explicit-cookie/10s retry/Clash policy distinct from GUI format resolution/two-stage-cookie/4-8s retry. Preserve existing result schemas.
+`batch_runner.BatchRunner` is the standalone Python runner. `BatchRunnerCore` has no constructor so the QThread adapter can inherit its business methods without duplicate QObject initialization; worker.py initializes it explicitly and maps callbacks to existing signals. CLI uses the same CompletionPool and direct-item core entry with best format and explicit cookies. GUI profiles use dynamic format selection and two-stage cookies. Both honor Retry-After through pacing.PlatformGate (fallback starts around 10s CLI, 30s GUI). Do not rotate nodes or refresh credentials in response to 429 or bot verification. Legacy CLI recovery flags remain parseable. Preserve existing result schemas.
 
 A result-write failure stops admission and propagates the original error; GUI ends in failure without 100% progress or starting another source group. Preserve downloaded files. Bot cutoff must drain and record accepted unstarted items before clearing the queue. Browser-only jobs are serialized even when added after pool creation. CLI KeyboardInterrupt returns 130. Register batch_runner in packaging and check it in frozen PYZ archives.
 

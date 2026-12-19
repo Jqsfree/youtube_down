@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,18 +21,24 @@ from downloader import (
     BRUTAL_MAX_WORKERS,
     VIDEO_EXTS,
     ErrorCategory,
+    QualitySkipped,
     YoutubeDownloader,
     _run_probe,
     classify_error,
     clean_error,
     is_brutal_retryable,
 )
+from download_errors import retry_after_from_error
 from logger_utils import AppLogger, redact
-from pacing import AdaptivePacer
+from pacing import PROFILES, AdaptivePacer, PlatformGate, interruptible_wait
 
 # GUI 顺序批量默认间隔（与 CLI --sleep-min/max 默认对齐）
 _GUI_SLEEP_MIN = 2.0
 _GUI_SLEEP_MAX = 4.0
+
+# 顺序模式单条视频的应用层限流重试预算（重试用同一 Cookie 上下文）。
+# 暴力模式传 0：外层 BRUTAL_EXTRA_RETRIES 是唯一的额外重试层，避免嵌套放大。
+RATE_LIMIT_EXTRA_RETRIES = 1
 
 # DownloaderFacade is the architectural name; concrete class remains YoutubeDownloader.
 DownloaderFacade = YoutubeDownloader
@@ -49,7 +55,7 @@ class DownloadPolicy:
     rate_backoff_seconds: tuple[int, ...]
 
 
-GUI_POLICY = DownloadPolicy("gui", "two_stage", "resolution", (4, 8))
+GUI_POLICY = DownloadPolicy("gui", "two_stage", "resolution", (30,))
 CLI_POLICY = DownloadPolicy("cli", "explicit_only", "best", (10,))
 
 
@@ -193,6 +199,7 @@ class CompletionPool:
         self._completed = completed or as_completed
         self.max_workers = parallel_workers(max_workers)
         self.inflight: dict = {}
+        self.stopping = threading.Event()
 
     def __enter__(self):
         self._context = self._factory(max_workers=self.max_workers)
@@ -219,6 +226,9 @@ class CompletionPool:
         return cancelled
 
     def __exit__(self, *args):
+        if args[0] is not None:
+            self.stopping.set()
+            self.cancel_pending()
         return self._context.__exit__(*args)
 
 
@@ -305,27 +315,34 @@ class BatchRunnerCore:
     def _process_one_video_brutal_unlocked(self, index: int, vid: str, total: int) -> dict[str, str]:
         dl = self._downloader.clone_for_worker(brutal=True)
         try:
+            # rate_limit_retries=0：外层暴力重试是唯一额外层，避免嵌套重试放大
             status, cookie_used, category, error_msg, title = self._try_download(
                 vid, index, total, use_cookies=False, downloader=dl, brutal=True,
+                rate_limit_retries=0,
             )
             if status == "failed":
                 if self._should_retry_with_cookie(category, error_msg) and self._has_cookie_for_source(vid):
                     status, cookie_used, category, error_msg, title = self._try_download(
                         vid, index, total, use_cookies=True, downloader=dl, brutal=True,
+                        rate_limit_retries=0,
                     )
             if status == "failed" and is_brutal_retryable(category):
-                for attempt in range(BRUTAL_EXTRA_RETRIES):
+                budget = RATE_LIMIT_EXTRA_RETRIES if self._rate_gate.profile else BRUTAL_EXTRA_RETRIES
+                for attempt in range(budget):
                     if self._is_cancelled():
                         break
-                    wait = 2 ** (attempt + 1)
-                    self._notify("status_changed", f"暴力重试 {vid}，{wait}s 后…")
-                    time.sleep(wait)
+                    wait = 0 if category.code == "RATE_LIMIT" else 2 ** (attempt + 1)
+                    if wait:
+                        self._notify("status_changed", f"网络重试 {vid}，{wait}s 后…")
+                    interruptible_wait(wait, stop=self._stop_requests, pause_event=self._pause_event)
                     if self._is_cancelled():
                         break
+                    self._rate_gate.record_retry()
                     status, cookie_used, category, error_msg, title = self._try_download(
                         vid, index, total, use_cookies=cookie_used, downloader=dl, brutal=True,
+                        rate_limit_retries=0,
                     )
-                    if status != "failed":
+                    if status != "failed" or not is_brutal_retryable(category):
                         break
             return self._finish_row(vid, status, category, error_msg, cookie_used, title)
         finally:
@@ -357,6 +374,8 @@ class BatchRunnerCore:
 
     @staticmethod
     def _should_retry_with_cookie(category: ErrorCategory, error_msg: str) -> bool:
+        if category.code in {"RATE_LIMIT", "CANCELLED"}:
+            return False
         if category.retry_cookie:
             return True
         lowered = (error_msg or "").lower()
@@ -465,7 +484,13 @@ class BatchRunnerCore:
 
                 speed = d.get("speed") or ""
                 if speed and isinstance(speed, (int, float)):
+                    with self._speed_lock:
+                        self._speeds[index] = speed
+                        aggregate = sum(self._speeds.values())
+                        count = len(self._speeds)
                     speed = _format_speed(speed)
+                    if count > 1:
+                        speed = f"{speed} · 合计 {_format_speed(aggregate)}"
                 self._notify("speed_changed", str(speed) if speed else "—")
 
                 eta = d.get("eta") or ""
@@ -479,8 +504,37 @@ class BatchRunnerCore:
                 )
                 self._notify("size_changed", size_text)
             elif status == "finished":
+                with self._speed_lock:
+                    self._speeds.pop(index, None)
                 self._notify("status_changed", "处理中...")
         return on_progress
+
+    def _download_resolved(
+        self, dl: YoutubeDownloader, video_id: str, info: dict[str, Any],
+        on_progress: Callable[[dict[str, Any]], None], use_cookies: bool,
+        cookie_args: dict[str, str], brutal: bool, *, format_on_download: bool,
+    ) -> tuple[str | None, str]:
+        """按已提取的 info 选格式并下载。返回 (path, skip_msg)；跳过时 path 为 None。"""
+        fmt, merge, expected_height = ("best", False, None) if format_on_download else self._resolve_format(info)
+        if fmt is None:
+            return None, f"低于 {self._min_height}p，跳过下载: {video_id}"
+        path = dl.download(
+            video_id=video_id, format_id=fmt,
+            output_dir=self._output_dir,
+            filename_stem=self._filename_stem(video_id),
+            progress_callback=on_progress, use_cookies=use_cookies,
+            needs_audio_merge=merge,
+            min_height=0 if expected_height is not None else self._min_height,
+            expected_height=expected_height,
+            strict_quality=self._strict_quality,
+            cookiefile_override=cookie_args.get("cookiefile"),
+            cookies_from_browser_override=cookie_args.get("cookies_from_browser"),
+            brutal=brutal,
+            audio_only=self._audio_only,
+            audio_format=self._audio_format,
+            **({"format_resolver": self._resolve_format, "metadata": info} if format_on_download else {}),
+        )
+        return path, ""
 
     def _try_download(
         self,
@@ -490,8 +544,12 @@ class BatchRunnerCore:
         use_cookies: bool = False,
         downloader: YoutubeDownloader | None = None,
         brutal: bool = False,
+        rate_limit_retries: int = RATE_LIMIT_EXTRA_RETRIES,
     ) -> tuple[str, bool, ErrorCategory, str, str]:
         """尝试获取信息 + 下载。默认不使用 Cookie。
+
+        限流重试预算为 rate_limit_retries 次：等平台闸门冷却后按原 Cookie
+        上下文重试，每次失败后重新分类，最终上报最后一次的真实错误。
 
         Returns:
             (status, cookie_used, category, error_or_path, title)
@@ -501,86 +559,78 @@ class BatchRunnerCore:
         on_progress = self._make_progress_cb(index, total)
 
         title = ""
-        try:
-            existing = self._find_existing(
-                video_id, self._output_dir,
-                min_height=_resume_min_height(video_id, self._min_height),
-                audio_only=self._audio_only,
+        platform = self._platform_for_source(video_id)
+        cookie_args = self._cookie_args_for_source(video_id) if use_cookies else {}
+        for attempt in range(rate_limit_retries + 1):
+            generation = self._rate_gate.acquire(
+                platform, stop=self._stop_requests, pause_event=self._pause_event,
             )
-            if existing:
-                self._notify("video_finished", index, str(existing), use_cookies, "")
-                return ("success", use_cookies, ErrorCategory("SUCCESS", False, ""), str(existing), "")
-
-            cookie_args = self._cookie_args_for_source(video_id) if use_cookies else {}
-            info = dl.get_info(
-                video_id,
-                use_cookies=use_cookies,
-                cookiefile_override=cookie_args.get("cookiefile"),
-                cookies_from_browser_override=cookie_args.get("cookies_from_browser"),
-            )
-            title = info.get("title", "") or ""
-            fmt, merge, expected_height = self._resolve_format(info)
-
-            if fmt is None:
-                msg = f"低于 {self._min_height}p，跳过下载: {video_id}"
-                self._notify("video_error", index, msg, use_cookies)
-                return ("skipped", use_cookies, ErrorCategory("SKIPPED", False, msg), msg, title)
-
-            path = dl.download(
-                video_id=video_id, format_id=fmt,
-                output_dir=self._output_dir,
-                filename_stem=self._filename_stem(video_id),
-                progress_callback=on_progress, use_cookies=use_cookies,
-                needs_audio_merge=merge,
-                min_height=0 if expected_height is not None else self._min_height,
-                expected_height=expected_height,
-                strict_quality=self._strict_quality,
-                cookiefile_override=cookie_args.get("cookiefile"),
-                cookies_from_browser_override=cookie_args.get("cookies_from_browser"),
-                brutal=brutal,
-                audio_only=self._audio_only,
-                audio_format=self._audio_format,
-            )
-            self._notify("video_finished", index, str(path), use_cookies, title)
-            return ("success", use_cookies, ErrorCategory("SUCCESS", False, ""), str(path), title)
-
-        except Exception as exc:
-            cat = classify_error(exc)
-            if cat.code == "RATE_LIMIT":
-                for wait in GUI_POLICY.rate_backoff_seconds:
-                    self._notify("status_changed", f"限流，{wait}s 后重试...")
-                    time.sleep(wait)
-                    if self._is_cancelled():
-                        break
-                    try:
-                        fmt, merge, expected_height = self._resolve_format(
-                            dl.get_info(video_id, use_cookies=False)
-                        )
-                        if fmt is None:
-                            return ("skipped", use_cookies, ErrorCategory("SKIPPED", False, ""), "", "")
-                        path = dl.download(
-                            video_id=video_id, format_id=fmt,
-                            output_dir=self._output_dir,
-                            filename_stem=self._filename_stem(video_id),
-                            progress_callback=on_progress,
-                            use_cookies=False,
-                            needs_audio_merge=merge,
-                            min_height=0 if expected_height is not None else self._min_height,
-                            expected_height=expected_height,
-                            strict_quality=self._strict_quality,
-                            brutal=brutal,
-                            audio_only=self._audio_only,
-                            audio_format=self._audio_format,
-                        )
-                        self._notify("video_finished", index, str(path), use_cookies, title)
-                        return ("success", use_cookies, ErrorCategory("SUCCESS", False, ""), str(path), title)
-                    except Exception:
+            if generation is None:
+                return ("failed", use_cookies, ErrorCategory("CANCELLED", False, ""), "下载已取消", title)
+            try:
+                existing = self._find_existing(
+                    video_id, self._output_dir,
+                    min_height=_resume_min_height(video_id, self._min_height),
+                    audio_only=self._audio_only,
+                )
+                if existing:
+                    self._notify("video_finished", index, str(existing), use_cookies, "")
+                    return ("success", use_cookies, ErrorCategory("SUCCESS", False, ""), str(existing), "")
+                # Keep the separate extraction path for browser DB fallback, extraction-only
+                # impersonation, and older downloader adapters.
+                dynamic = (isinstance(dl, YoutubeDownloader)
+                           and not getattr(dl, "_impersonate_extract", False)
+                           and not use_cookies)
+                info = {}
+                if not dynamic:
+                    info = dl.get_info(
+                        video_id, use_cookies=use_cookies,
+                        cookiefile_override=cookie_args.get("cookiefile"),
+                        cookies_from_browser_override=cookie_args.get("cookies_from_browser"),
+                    )
+                    title = info.get("title", "") or title
+                    if self._stop_requests():
+                        return ("failed", use_cookies, ErrorCategory("CANCELLED", False, ""), "下载已取消", title)
+                path, skip_msg = self._download_resolved(
+                    dl, video_id, info, on_progress, use_cookies, cookie_args, brutal,
+                    format_on_download=dynamic,
+                )
+                title = info.get("title") or title
+                if skip_msg:
+                    self._notify("video_error", index, skip_msg, use_cookies)
+                    return ("skipped", use_cookies, ErrorCategory("SKIPPED", False, skip_msg), skip_msg, title)
+                self._rate_gate.on_success(platform, generation)
+                self._notify("video_finished", index, str(path), use_cookies, title)
+                return ("success", use_cookies, ErrorCategory("SUCCESS", False, ""), str(path), title)
+            except QualitySkipped as exc:
+                self._notify("video_error", index, str(exc), use_cookies)
+                return ("skipped", use_cookies, ErrorCategory("SKIPPED", False, str(exc)), str(exc), title)
+            except Exception as exc:
+                cat = classify_error(exc)
+                if cat.code == "RATE_LIMIT":
+                    self._rate_gate.hit(platform, retry_after_from_error(exc))
+                    delay = self._rate_gate.cooldown_remaining(platform)
+                    self._notify("status_changed", f"{platform} 限流，暂停新请求 {delay:.1f} 秒")
+                    if attempt < rate_limit_retries:
+                        self._rate_gate.record_retry()
                         continue
+                AppLogger.log_exception(exc, f"批量下载失败: {video_id}")
+                self._notify("video_error", index, clean_error(exc), use_cookies)
+                return ("failed", use_cookies, cat, str(exc), title)
+            finally:
+                self._rate_gate.release(platform)
+                with self._speed_lock:
+                    self._speeds.pop(index, None)
 
-            AppLogger.log_exception(exc, f"批量下载失败: {video_id}")
-            self._notify("video_error", index, clean_error(exc), use_cookies)
-            return ("failed", use_cookies, cat, str(exc), title)
+    def _stop_requests(self) -> bool:
+        cutoff = getattr(self, "_stop_bot", None)
+        return (self._is_cancelled() or getattr(self, "_record_error", None) is not None
+                or (cutoff is not None and cutoff.is_set()))
 
+    def configure_profile(self, name: str, gate: PlatformGate | None = None) -> None:
+        profile = PROFILES[name]
+        self._rate_gate = gate or PlatformGate(base_cooldown=GUI_POLICY.rate_backoff_seconds[0], max_cooldown=300, profile=profile)
+        self._brutal_mode = True
 
     def _initialize(
         self,
@@ -638,6 +688,11 @@ class BatchRunnerCore:
         self._failed_records: set[str] = set()
         self._record_error: Exception | None = None
         self._indices = {vid: index for index, vid in enumerate(video_ids)}
+        # 平台级限流闸门：429 后暂停同平台准入并降低并发，健康后逐步恢复
+        self._stop_bot = threading.Event()
+        self._speed_lock = threading.Lock()
+        self._speeds: dict[int, float] = {}
+        self._rate_gate = PlatformGate(base_cooldown=GUI_POLICY.rate_backoff_seconds[0], max_cooldown=300.0)
 
     @property
     def overview_path(self) -> Path:
@@ -689,7 +744,7 @@ class BatchRunnerCore:
 
     def _wait_if_paused(self) -> None:
         """暂停只发生在两个视频之间；取消会结束等待。"""
-        while not self._pause_event.is_set() and not self._is_cancelled():
+        while not self._pause_event.is_set() and not self._stop_requests():
             self._pause_event.wait(0.2)
 
     def _is_cancelled(self) -> bool:
@@ -729,6 +784,7 @@ class BatchRunnerCore:
         self._fatal_error = ""
         self._failed_records = set()
         self._record_error = None
+        self._stop_bot.clear()
         self._batch_results = []
         self._resumed = 0
         try:
@@ -832,6 +888,7 @@ class BatchRunnerCore:
         """顺序批量：AdaptivePacer 间隔 + 连续 bot/429 熔断。"""
         pacer = self._make_pacer()
         bot_streak = 0
+        last_finish: float | None = None
         downloaded = fail_count = skip_count = 0
         work = self._iter_work(pending)
         idx = -1
@@ -844,6 +901,7 @@ class BatchRunnerCore:
                 break
             idx += 1
             i, vid = item
+            platform = self._platform_for_source(vid)
             if bot_streak >= BOT_STREAK_LIMIT:
                 self._notify("status_changed",
                     "连续触发机器人验证/限流，已停止本批剩余任务"
@@ -871,6 +929,10 @@ class BatchRunnerCore:
                     )
                     skip_count += 1
                 break
+            # 任务开始前节流（而非结束后）：初始与追加任务一致，且最后一条后不多睡
+            pacer.delay_since(last_finish, stop=self._is_cancelled, pause_event=self._pause_event)
+            if self._stop_requests():
+                break
 
             row = self._process_one_video(i, vid, self._denominator(total))
             results.append(row)
@@ -886,18 +948,15 @@ class BatchRunnerCore:
                 fail_count += 1
                 if self._is_bot_or_rate(row):
                     bot_streak += 1
-                    self._notify("status_changed",
-                        f"触发限流/bot，退避后继续（连续 {bot_streak}/{BOT_STREAK_LIMIT}）"
-                    )
-                    pacer.on_bot_or_rate_limit()
+                    if row.get("error_category") != "RATE_LIMIT":
+                        self._rate_gate.hit(platform, bot=True)
+                    self._notify("status_changed", f"限流或验证（连续 {bot_streak}/{BOT_STREAK_LIMIT}）")
+                    if hasattr(pacer, "slow_down"):
+                        pacer.slow_down()
                 else:
                     bot_streak = 0
 
-            if not self._is_cancelled():
-                # 活动队列模式：只有确实还有待跑任务时才节流
-                more = self._live_pending() if self._queue_open else idx < len(pending) - 1
-                if more:
-                    pacer.wait()
+            last_finish = time.monotonic()
             self._advance_progress()
 
         return downloaded, fail_count, skip_count, results
@@ -917,7 +976,8 @@ class BatchRunnerCore:
         return completed
 
     def _brutal_max_workers(self) -> int:
-        return parallel_workers(BRUTAL_MAX_WORKERS, self._uses_browser_cookies_only())
+        profile = self._rate_gate.profile
+        return parallel_workers(profile.maximum if profile else BRUTAL_MAX_WORKERS, self._uses_browser_cookies_only())
 
     def _source_uses_browser_cookies(self, source: str) -> bool:
         args = self._cookie_args_for_source(source)
@@ -1068,16 +1128,17 @@ class BatchRunnerCore:
         results: list[dict[str, str]],
     ) -> tuple[int, int, int, list[dict[str, str]]]:
         max_workers = self._brutal_max_workers()
-        if max_workers < BRUTAL_MAX_WORKERS:
+        if max_workers == 1:
             self._notify("status_changed",
-                "浏览器 Cookie 不支持多线程，已改为单线程暴力下载"
+                "浏览器 Cookie 不支持多线程，已改为单线程下载"
             )
 
         stats_lock = threading.Lock()
         results_lock = threading.Lock()
         stats = {"completed": 0, "downloaded": 0, "fail": 0, "skip": 0, "bot_streak": 0}
-        stop_bot = threading.Event()
+        stop_bot = self._stop_bot
         pending_iter = iter(pending)
+        deferred: dict[str, deque[tuple[int, str]]] = {}
 
         def _take(block: bool = False) -> tuple[int, str] | None:
             try:
@@ -1087,6 +1148,38 @@ class BatchRunnerCore:
             if not self._queue_open:
                 return None
             return self._next_live_item(block=block)
+
+        def _submit() -> bool:
+            self._wait_if_paused()
+            if self._stop_requests():
+                return False
+            active = Counter(self._platform_for_source(v) for _, v in pool.inflight.values())
+
+            def ready(platform):
+                return (not self._rate_gate.cooldown_remaining(platform)
+                        and active[platform] < self._rate_gate.worker_ceiling(platform, max_workers))
+
+            available = next((p for p in deferred if ready(p)), None)
+            if available is not None:
+                item = deferred[available].popleft()
+                if not deferred[available]:
+                    del deferred[available]
+            else:
+                while not self._stop_requests():
+                    item = _take()
+                    if item is None:
+                        return False
+                    platform = self._platform_for_source(item[1])
+                    if ready(platform):
+                        break
+                    deferred.setdefault(platform, deque()).append(item)
+                else:
+                    return False
+            if self._stop_requests():
+                deferred.setdefault(self._platform_for_source(item[1]), deque()).appendleft(item)
+                return False
+            pool.submit(item, _job, *item)
+            return True
 
         def _job(index: int, vid: str) -> dict[str, str]:
             if self._record_error is not None:
@@ -1115,6 +1208,9 @@ class BatchRunnerCore:
                             stop_bot.set()
                     else:
                         stats["bot_streak"] = 0
+            platform = self._platform_for_source(vid)
+            if self._is_bot_or_rate(row) and row.get("error_category") != "RATE_LIMIT":
+                self._rate_gate.hit(platform, bot=True)
             if not self._is_cancelled():
                 self._advance_progress()
             with results_lock:
@@ -1125,22 +1221,9 @@ class BatchRunnerCore:
         with self._make_pool(max_workers) as pool:
             inflight = pool.inflight
 
-            def _submit(block: bool = False) -> bool:
-                self._wait_if_paused()
-                if stop_bot.is_set() or self._is_cancelled() or self._record_error is not None:
-                    return False
-                item = _take(block)
-                if item is None:
-                    return False
-                index, vid = item
-                pool.submit((index, vid), _job, index, vid)
-                return True
-
-            for _ in range(max_workers):
-                if not _submit():
-                    break
-
-            while inflight or self._live_open():
+            while True:
+                while len(inflight) < max_workers and _submit():
+                    pass
                 if self._record_error is not None:
                     pool.cancel_pending()
                     raise self._record_error
@@ -1148,16 +1231,17 @@ class BatchRunnerCore:
                     cancelled_pending.extend(pool.cancel_pending())
                     break
                 if not inflight:
-                    # 活动队列暂时为空：等新任务，避免忙等
-                    if not self._wait_for_live_work():
+                    if deferred:
+                        delay = min(self._rate_gate.cooldown_remaining(p) for p in deferred)
+                        interruptible_wait(min(0.2, delay), stop=self._stop_requests,
+                                           pause_event=self._pause_event)
+                        continue
+                    if not self._live_open() or not self._wait_for_live_work():
                         break
-                    for _ in range(max_workers):
-                        if not _submit():
-                            break
                     continue
                 for fut in pool.completed():
                     index, vid = pool.pop(fut)
-                    if self._is_cancelled() or stop_bot.is_set():
+                    if self._is_cancelled():
                         cancelled_pending.extend(pool.cancel_pending())
                         break
                     try:
@@ -1177,18 +1261,17 @@ class BatchRunnerCore:
                             stats["fail"] += 1
                     if stop_bot.is_set():
                         self._notify("status_changed",
-                            "暴力模式连续触发机器人验证/限流，已停止提交新任务"
+                            "并行下载连续触发机器人验证/限流，已停止提交新任务"
                         )
                         cancelled_pending.extend(pool.cancel_pending())
                         break
-                    _submit()
                     break  # 重新 as_completed，纳入新提交的 future
 
             # Atomically stop admission, then account for every accepted unstarted item.
-            if stop_bot.is_set():
+            if stop_bot.is_set() and self._record_error is None:
                 with self._live_cond:
                     self._accepting = False
-                    leftovers = cancelled_pending + list(pending_iter) + list(self._live)
+                    leftovers = cancelled_pending + list(pending_iter) + [item for q in deferred.values() for item in q] + list(self._live)
                     self._live.clear()
                     self._live_cond.notify_all()
                 self.close_queue()
@@ -1280,11 +1363,16 @@ def download_direct_item(
     dl: YoutubeDownloader, video_id: str, output_dir: Path, min_height: int,
     *, brutal: bool = False, stem: str | None = None,
     audio_only: bool = False, audio_format: str = "m4a",
+    gate: PlatformGate | None = None, stop=None,
 ) -> dict[str, str]:
     """Direct/best-format policy used by CLI; explicit cookies and retry timing stay intact."""
     effective_min = 0 if is_generic_source(video_id) else min_height
     last_exc: Exception | None = None
+    platform = BatchRunnerCore._platform_for_source(video_id)
     for attempt in range(2):
+        generation = gate.acquire(platform, stop=stop) if gate else None
+        if gate and generation is None:
+            return direct_result(video_id, output_dir, "failed", "CANCELLED", "下载已取消")
         try:
             path = dl.download(
                 video_id=video_id,
@@ -1300,6 +1388,8 @@ def download_direct_item(
                 audio_only=audio_only,
                 audio_format=audio_format,
             )
+            if gate:
+                gate.on_success(platform, generation)
             return {
                 "video_id": video_id,
                 "status": "success",
@@ -1318,14 +1408,24 @@ def download_direct_item(
                 return direct_result(video_id, output_dir, "skipped", "SKIPPED", msg)
             if "requested format is not available" in msg.lower():
                 return direct_result(video_id, output_dir, "skipped", "SKIPPED", msg)
-            if cat.code == "RATE_LIMIT" and attempt < len(CLI_POLICY.rate_backoff_seconds):
-                time.sleep(CLI_POLICY.rate_backoff_seconds[attempt])
-                continue
+            if cat.code == "RATE_LIMIT":
+                retry_after = retry_after_from_error(exc)
+                if gate:
+                    gate.hit(platform, retry_after)
+                elif attempt == 0:
+                    time.sleep(retry_after if retry_after is not None else CLI_POLICY.rate_backoff_seconds[0])
+                if attempt == 0:
+                    if gate:
+                        gate.record_retry()
+                    continue
             return direct_result(
                 video_id, output_dir,
                 "failed" if cat.code != "SKIPPED" else "skipped",
                 cat.code, msg,
             )
+        finally:
+            if gate:
+                gate.release(platform)
     assert last_exc is not None
     cat = classify_error(last_exc)
     return direct_result(video_id, output_dir, "failed", cat.code, clean_error(last_exc))

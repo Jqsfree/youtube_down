@@ -166,6 +166,10 @@ def verify_duration(path: Path, expected_duration: float | str | None, probe: Ca
     )
     if not probed:
         raise yt_dlp.utils.DownloadError(FFPROBE_UNAVAILABLE)
+    _check_duration(path, duration_out, expected_duration)
+
+
+def _check_duration(path, duration_out, expected_duration):
     if not duration_out.strip():
         raise yt_dlp.utils.DownloadError(
             f"下载文件无法解析为有效媒体: {path}"
@@ -198,34 +202,63 @@ def verify_height(path: Path, min_height: int = 0, expected_height: int | None =
         )
         if not probed:
             raise yt_dlp.utils.DownloadError(FFPROBE_UNAVAILABLE)
-        height_str = height_str.strip()
-        if not height_str:
-            raise yt_dlp.utils.DownloadError(
-                "无法校验视频分辨率：ffprobe 未返回宽高"
-            )
-        try:
-            parts = [p.strip() for p in height_str.split(",") if p.strip()]
-            dims = [int(p) for p in parts[:2]]
-            # 竖屏按短边计档（与 format_height 一致）
-            actual_height = min(dims) if len(dims) >= 2 else dims[0]
-            if expected_height is not None:
-                tolerance = max(8, int(expected_height * 0.02))
-                if abs(actual_height - expected_height) > tolerance:
-                    raise yt_dlp.utils.DownloadError(
-                        f"下载视频分辨率 ({actual_height}p)"
-                        f" 与目标档位 ({expected_height}p) 不符"
-                    )
-            elif actual_height < min_height:
+        _check_height(height_str, min_height, expected_height)
+
+
+def _check_height(height_str, min_height, expected_height):
+    height_str = height_str.strip()
+    if not height_str:
+        raise yt_dlp.utils.DownloadError(
+            "无法校验视频分辨率：ffprobe 未返回宽高"
+        )
+    try:
+        parts = [p.strip() for p in height_str.split(",") if p.strip()]
+        dims = [int(p) for p in parts[:2]]
+        # 竖屏按短边计档（与 format_height 一致）
+        actual_height = min(dims) if len(dims) >= 2 else dims[0]
+        if expected_height is not None:
+            tolerance = max(8, int(expected_height * 0.02))
+            if abs(actual_height - expected_height) > tolerance:
                 raise yt_dlp.utils.DownloadError(
                     f"下载视频分辨率 ({actual_height}p)"
-                    f" 低于最低要求 ({min_height}p)"
+                    f" 与目标档位 ({expected_height}p) 不符"
                 )
-        except ValueError as exc:
+        elif actual_height < min_height:
             raise yt_dlp.utils.DownloadError(
-                f"无法解析视频分辨率用于校验: {height_str!r}"
-            ) from exc
+                f"下载视频分辨率 ({actual_height}p)"
+                f" 低于最低要求 ({min_height}p)"
+            )
+    except (ValueError, IndexError) as exc:
+        raise yt_dlp.utils.DownloadError(
+            f"无法解析视频分辨率用于校验: {height_str!r}"
+        ) from exc
 
 
+def verify_download(path: Path, expected_duration, *, audio_only: bool, require_audio: bool,
+                    min_height: int, expected_height: int | None, probe=None) -> None:
+    """Read all tracks and duration in one ffprobe process for the completed file."""
+    verify_file_size(path)
+    ok, output = (probe or run_probe)([
+        "-v", "error", "-show_entries", "format=duration:stream=codec_type,codec_name,width,height",
+        "-of", "json", str(path),
+    ])
+    if not ok:
+        raise yt_dlp.utils.DownloadError(FFPROBE_UNAVAILABLE)
+    try:
+        data = json.loads(output)
+    except ValueError as exc:
+        raise yt_dlp.utils.DownloadError(f"下载文件无法解析为有效媒体: {path}") from exc
+    streams = data.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    if not audio_only and video is None:
+        raise yt_dlp.utils.DownloadError(f"下载结果只有音频或缺少视频轨: {path}")
+    if (audio_only or require_audio) and not audio.get("codec_name"):
+        raise yt_dlp.utils.DownloadError(f"下载结果缺少音轨: {path}")
+    _check_duration(path, str(data.get("format", {}).get("duration", "")), expected_duration)
+    if not audio_only and (min_height > 0 or (expected_height or 0) > 0):
+        dims = f"{video.get('width', '')},{video.get('height', '')}"
+        _check_height(dims, min_height, expected_height if (expected_height or 0) > 0 else None)
 
 
 def verify_file_size(path: Path) -> None:

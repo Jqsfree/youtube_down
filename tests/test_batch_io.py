@@ -167,6 +167,36 @@ def test_overview_concurrent_upserts(tmp_path: Path) -> None:
     assert not list(tmp_path.glob(".*.tmp"))
 
 
+def test_overview_external_success_survives_stale_failure(tmp_path):
+    first = OverviewStore(tmp_path)
+    stale = OverviewStore(tmp_path)
+    video = tmp_path / "demo.mp4"
+    video.write_bytes(b"video")
+    first.upsert(source="a", row_no=1, media_id="a", status="success", output_file=video)
+    stale.upsert(source="a", row_no=1, media_id="a", status="failed")
+    assert OverviewStore(tmp_path).completed_ids("a") == {"a"}
+
+
+def test_overview_write_failure_does_not_commit_cache(tmp_path, monkeypatch):
+    import pytest
+    store = OverviewStore(tmp_path)
+    def fail():
+        raise OSError("disk full")
+    monkeypatch.setattr(store, "_flush", fail)
+    with pytest.raises(OSError, match="disk full"):
+        store.upsert(source="a", row_no=1, media_id="a", status="success")
+    assert not store.status_of("a", "a")
+
+
+def test_external_unreadable_overview_is_never_replaced(tmp_path):
+    import pytest
+    store = OverviewStore(tmp_path)
+    store.path.write_bytes(b"\xffbroken")
+    with pytest.raises(ValueError, match="无法完整读取下载总览"):
+        store.upsert(source="a", row_no=1, media_id="a", status="success")
+    assert store.path.read_bytes() == b"\xffbroken"
+
+
 def test_existing_overview_with_invalid_utf8_is_not_overwritten(tmp_path: Path) -> None:
     path = tmp_path / OVERVIEW_NAME
     original = b"\xff\xfe\xffinvalid csv"

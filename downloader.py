@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -443,6 +444,10 @@ def dump_browser_cookies(browser_spec: str, dest: Path) -> Path:
 
 
 
+class QualitySkipped(Exception):
+    """No format satisfies the requested quality."""
+
+
 class YoutubeDownloader:
     """封装所有 yt-dlp 交互。
 
@@ -497,7 +502,7 @@ class YoutubeDownloader:
         """复制 Cookie 配置供并行 worker 使用（独立 yt-dlp 锁）。"""
         overrides = dict(self._ydl_opt_overrides)
         if brutal:
-            overrides.update(BRUTAL_YDL_OPTS)
+            overrides = {**BRUTAL_YDL_OPTS, **overrides}
         clone = YoutubeDownloader(cookies_from_browser="", ydl_opt_overrides=overrides)
         clone._cookiefile_path = self._cookiefile_path
         clone._cookiefile_platform = self._cookiefile_platform
@@ -749,6 +754,8 @@ class YoutubeDownloader:
                 opts["extractor_args"] = merged_ea
             else:
                 opts.update(overrides)
+        if opts.get("ratelimit") and opts["ratelimit"] <= opts.get("throttledratelimit", 0):
+            opts.pop("throttledratelimit", None)
         return opts
 
     # ------------------------------------------------------------------
@@ -828,6 +835,8 @@ class YoutubeDownloader:
                     if "copy chrome cookie" in str(exc).lower():
                         self._browser_cookie_broken = True  # 锁库，后续跳过浏览器 Cookie
                     last_err = exc
+                    if classify_error(exc).code in {"RATE_LIMIT", "BOT_VERIFICATION", "CANCELLED"}:
+                        break
         if last_err:
             detail = clean_error(last_err)
             raise yt_dlp.utils.DownloadError(
@@ -973,6 +982,8 @@ class YoutubeDownloader:
         filename_stem: str | None = None,
         audio_only: bool = False,
         audio_format: str = "m4a",
+        format_resolver: Callable[[dict], tuple[str | None, bool, int | None]] | None = None,
+        metadata: dict[str, str] | None = None,
     ) -> Path:
         """下载指定格式的视频。
 
@@ -1000,7 +1011,15 @@ class YoutubeDownloader:
         if self._browser_cookie_broken and not has_explicit:
             use_cookies = False
 
+        started = time.monotonic()
+        first_byte = transfer_end = None
+
         def _progress_hook(d: dict[str, Any]) -> None:
+            nonlocal first_byte, transfer_end
+            if first_byte is None and d.get("status") == "downloading":
+                first_byte = time.monotonic()
+            if d.get("status") == "finished":
+                transfer_end = time.monotonic()
             if progress_callback:
                 progress_callback(d)
             if self._is_cancelled():
@@ -1042,6 +1061,25 @@ class YoutubeDownloader:
             **download_extras,
         )
 
+        if format_resolver and not audio_only:
+            # yt-dlp calls this with normalized formats before transferring media.
+            def select_format(context):
+                nonlocal expected_height, needs_audio_merge, min_height
+                selected, needs_audio_merge, expected_height = format_resolver(
+                    {"formats": context["formats"], "_platform": media.platform},
+                )
+                if selected is None:
+                    raise QualitySkipped(f"低于 {min_height}p，跳过下载: {video_id}")
+                if expected_height is not None:
+                    min_height = 0
+                spec = self.build_format_selector(
+                    selected, min_height=min_height if selected == "best" else 0,
+                    needs_audio_merge=needs_audio_merge,
+                )
+                return ydl.build_format_selector(spec)(context)
+
+            opts["format"] = select_format
+
         protected: list[tuple[Path, Path]] = []
         exts = AUDIO_EXTS if audio_only else VIDEO_EXTS
         if filename_stem:
@@ -1052,11 +1090,15 @@ class YoutubeDownloader:
                 with _open_ydl(opts, media.platform) as ydl:
                     try:
                         info = ydl.extract_info(url, download=True)
+                    except QualitySkipped:
+                        raise
                     except Exception as exc:
                         AppLogger.log_exception(exc, f"下载失败: {video_id}")
                         raise
                     if info is None:
                         raise yt_dlp.utils.DownloadError("下载失败：无法获取视频信息")
+                    if metadata is not None:
+                        metadata["title"] = info.get("title") or ""
                     filename: str = ydl.prepare_filename(info)
                     path = Path(filename)
                     preferred_exts = AUDIO_EXTS if audio_only else VIDEO_EXTS
@@ -1074,33 +1116,24 @@ class YoutubeDownloader:
                             raise yt_dlp.utils.DownloadError(
                                 f"下载完成但找不到输出文件: {path}"
                             )
-                    probe_ops.verify_file_size(path)
-
-                    audio_codec = self._audio_codec(path)
-                    if audio_only:
-                        if not audio_codec:
-                            raise yt_dlp.utils.DownloadError(
-                                f"下载结果缺少音轨: {path}"
-                            )
-                    else:
-                        if not self._has_video_stream(path):
-                            raise yt_dlp.utils.DownloadError(
-                                f"下载结果只有音频或缺少视频轨: {path}"
-                            )
-                        if needs_audio_merge and not audio_codec:
-                            raise yt_dlp.utils.DownloadError(
-                                f"下载结果缺少音轨（合并失败）: {path}"
-                            )
-
-                    probe_ops.verify_duration(path, info.get("duration"), probe=_run_probe)
-
-                if not audio_only:
-                    probe_ops.verify_height(path, min_height, expected_height, probe=_run_probe)
+                    validation_start = time.monotonic()
+                    probe_ops.verify_download(
+                        path, info.get("duration"), audio_only=audio_only, require_audio=needs_audio_merge,
+                        min_height=min_height, expected_height=expected_height, probe=_run_probe,
+                    )
 
                 ok = True
+                if first_byte and transfer_end:
+                    AppLogger.get_logger().debug(
+                        "platform=%s startup_s=%.3f transfer_s=%.3f postprocess_s=%.3f validation_s=%.3f",
+                        media.platform, first_byte - started, transfer_end - first_byte,
+                        validation_start - transfer_end, time.monotonic() - validation_start,
+                    )
                 if isinstance(opts.get("logger"), _EngineLogger):
                     opts["logger"].event("done", "SUCCESS")
                 return path
+        except QualitySkipped:
+            raise
         except Exception as exc:
             if isinstance(opts.get("logger"), _EngineLogger):
                 opts["logger"].failure(exc)

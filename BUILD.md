@@ -244,7 +244,7 @@ GUI 使用 `~/Downloads/youtube_downloader.log`，CLI 使用 `--results-dir`（�
 
 GUI 的批量状态、格式回退、两阶段 Cookie、重试、暂停/取消和活动队列由 batch_runner 承担；worker 的 BatchDownloadWorker 保留 QThread/Signal 及原方法入口。普通 Python 可直接使用 BatchRunner，callbacks 使用原信号名称对应的可调用对象，不需要 Qt 或事件循环。单个 runner 同时只运行一个消费循环。
 
-GUI 和 CLI 共用 CompletionPool 的提交、完成、取消和线程池关闭，以及基础探测/worker 数配置。CLI 的 direct-item 入口保持 best+最低高度、显式 Cookie、10 秒限流重试；GUI 保持档位获取、两阶段 Cookie 和 4/8 秒退避。CLI 的文件发现、多来源输出、Clash 回调与控制台呈现继续留在客户端。现有两端续传验证强度差异保留；本次没有增加全局连接预算或持久化格式。
+GUI 和 CLI 共用 CompletionPool 及按平台冷却的 PlatformGate。两端保留不同的格式选择和 Cookie 策略，详见[架构说明](docs/architecture.md)及[使用手册](docs/usage.md)。
 
 总览写入失败会中止本批，保留媒体，关闭入队，向 Python 调用方抛原错误；GUI 接收失败汇总并停止后续文件组，不显示成功完成或 100%。并发记录失败不会重写为 UNKNOWN 下载失败。风控熔断会停止接收新任务，将已接收但未开始的任务记为跳过；取消等待队列不触发新下载，退避取消后不再重新获取信息。CLI Ctrl-C 返回 130。
 

@@ -52,10 +52,14 @@ class _FakePacer:
     def wait(self) -> None:
         pass
 
+    def delay_since(self, last_ts=None, **kwargs):
+        return 0.0
+
 
 @pytest.fixture(autouse=True)
 def _no_pacing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("worker.AdaptivePacer", _FakePacer)
+    monkeypatch.setattr("batch_runner.AdaptivePacer", _FakePacer)
 
 
 def _make_worker(tmp_path: Path, ids: list[str], live: bool = True) -> BatchDownloadWorker:

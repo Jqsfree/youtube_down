@@ -33,7 +33,7 @@ def runner(tmp_path, ids=None, downloader=None, callbacks=None):
     from batch_runner import BatchRunner
     from types import SimpleNamespace
     result = BatchRunner(downloader or FakeDownloader(), ids or [], 'auto', tmp_path, callbacks=callbacks)
-    result._make_pacer = lambda: SimpleNamespace(on_success=lambda: None, on_skip=lambda: None, on_bot_or_rate_limit=lambda: None, wait=lambda: None)
+    result._make_pacer = lambda: SimpleNamespace(on_success=lambda: None, on_skip=lambda: None, on_bot_or_rate_limit=lambda **k: None, wait=lambda **k: None, delay_since=lambda *a, **k: 0.0)
     return result
 
 
@@ -345,7 +345,7 @@ def test_frontend_policies_are_explicit_and_preserve_retry_contract():
     assert GUI_POLICY.name == "gui"
     assert GUI_POLICY.cookie_mode == "two_stage"
     assert GUI_POLICY.format_mode == "resolution"
-    assert GUI_POLICY.rate_backoff_seconds == (4, 8)
+    assert GUI_POLICY.rate_backoff_seconds == (30,)
     assert CLI_POLICY.name == "cli"
     assert CLI_POLICY.cookie_mode == "explicit_only"
     assert CLI_POLICY.format_mode == "best"

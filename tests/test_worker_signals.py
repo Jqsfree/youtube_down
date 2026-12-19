@@ -38,13 +38,6 @@ def test_qthread_runner_emits_completion_from_real_thread(tmp_path: Path) -> Non
         format_id="auto", output_dir=tmp_path, min_height=0,
     )
 
-    class NoWait:
-        def on_success(self): pass
-        def on_skip(self): pass
-        def on_bot_or_rate_limit(self): pass
-        def wait(self): pass
-
-    worker._make_pacer = NoWait
     spy = QSignalSpy(worker.all_finished)
     worker.start()
     try:

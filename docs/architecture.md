@@ -51,8 +51,8 @@ GUI (main.py / gui.py / theme.py)    CLI (download_cli.py)
 | 维度 | GUI 批量 | CLI |
 | --- | --- | --- |
 | Cookie | 默认无 Cookie，特定错误触发二阶段重试；浏览器读取须授权 | 默认无浏览器读取，显式指定 Cookie 后按 direct-item 入口使用 |
-| 格式选择 | 视频信息→格式档位/回退；支持最低清晰度 | `best` + 最低高度与相关校验 |
-| 限流重试 | 批量处理实现了 4、8 秒退避 | direct-item 10 秒限流重试 |
+| 格式选择 | 普通公开下载在单次提取中选格式，Cookie 与实验指纹保留独立提取；支持最低清晰度 | `best` + 最低高度与相关校验 |
+| 限流重试 | 按平台冷却，遵守 Retry-After | 共用平台冷却机制，参数见[使用手册](usage.md) |
 | 并发 | Qt worker 适配 Qt-free 执行核心 | ThreadPoolExecutor/CompletionPool |
 | 可观测 | Qt Signals、GUI 日志、下载总览 | 控制台、CLI 日志、下载总览 |
 
