@@ -1,6 +1,6 @@
 # 构建、依赖与发布
 
-> 本文件仅维护**构建和发布工艺**；当前架构/策略以 [docs/architecture.md](docs/architecture.md) 为准，开发测试以 [docs/development.md](docs/development.md) 为准。正式安装包 v1.4.0 不包含 2026-11-05 合入 main 的后续修复；不得混淆源码与 Release。
+> 本文件仅维护**构建和发布工艺**；当前架构/策略以 [docs/architecture.md](docs/architecture.md) 为准，开发测试以 [docs/development.md](docs/development.md) 为准。当前正式版本与下载链接见 [README](README.md#下载与支持范围)。
 
 ## 技术栈
 
