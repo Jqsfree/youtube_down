@@ -5,6 +5,7 @@ import threading
 import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -43,6 +44,19 @@ RATE_LIMIT_EXTRA_RETRIES = 1
 DownloaderFacade = YoutubeDownloader
 
 AUTO_FORMAT_ID = "auto"
+
+
+@dataclass(frozen=True)
+class DownloadPolicy:
+    """Explicitly document intentional GUI/CLI behavior differences."""
+    name: str
+    cookie_mode: str
+    format_mode: str
+    rate_backoff_seconds: tuple[int, ...]
+
+
+GUI_POLICY = DownloadPolicy("gui", "two_stage", "resolution", (30,))
+CLI_POLICY = DownloadPolicy("cli", "explicit_only", "best", (10,))
 
 
 def _media_stem(source: str) -> str:
@@ -168,6 +182,14 @@ def _format_size(size_bytes: int | float) -> str:
 
 def parallel_workers(requested: int, browser_only: bool = False) -> int:
     return 1 if browser_only else max(1, requested)
+
+
+def is_bot_or_rate_failure(row: dict[str, str]) -> bool:
+    """Keep GUI and CLI bot/rate cutoff classification aligned."""
+    if (row.get("error_category") or "") in {"BOT_VERIFICATION", "RATE_LIMIT"}:
+        return True
+    message = (row.get("error_message") or "").lower()
+    return "not a bot" in message or "captcha" in message
 
 
 class CompletionPool:
@@ -607,7 +629,7 @@ class BatchRunnerCore:
 
     def configure_profile(self, name: str, gate: PlatformGate | None = None) -> None:
         profile = PROFILES[name]
-        self._rate_gate = gate or PlatformGate(base_cooldown=30, max_cooldown=300, profile=profile)
+        self._rate_gate = gate or PlatformGate(base_cooldown=GUI_POLICY.rate_backoff_seconds[0], max_cooldown=300, profile=profile)
         self._brutal_mode = True
 
     def _initialize(
@@ -670,7 +692,7 @@ class BatchRunnerCore:
         self._stop_bot = threading.Event()
         self._speed_lock = threading.Lock()
         self._speeds: dict[int, float] = {}
-        self._rate_gate = PlatformGate(base_cooldown=30.0, max_cooldown=300.0)
+        self._rate_gate = PlatformGate(base_cooldown=GUI_POLICY.rate_backoff_seconds[0], max_cooldown=300.0)
 
     @property
     def overview_path(self) -> Path:
@@ -855,11 +877,7 @@ class BatchRunnerCore:
 
     @staticmethod
     def _is_bot_or_rate(row: dict[str, str]) -> bool:
-        cat = row.get("error_category") or ""
-        if cat in {"BOT_VERIFICATION", "RATE_LIMIT"}:
-            return True
-        err = (row.get("error_message") or "").lower()
-        return "not a bot" in err or "captcha" in err
+        return is_bot_or_rate_failure(row)
 
     def _run_sequential(
         self,
@@ -1395,7 +1413,7 @@ def download_direct_item(
                 if gate:
                     gate.hit(platform, retry_after)
                 elif attempt == 0:
-                    time.sleep(retry_after if retry_after is not None else 10)
+                    time.sleep(retry_after if retry_after is not None else CLI_POLICY.rate_backoff_seconds[0])
                 if attempt == 0:
                     if gate:
                         gate.record_retry()

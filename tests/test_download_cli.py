@@ -24,7 +24,11 @@ def test_collect_completed_ids_requires_valid_media(tmp_path: Path, monkeypatch)
     (out / "lowres00000.mp4").write_bytes(b"x" * 2048)
     (out / "tiny.mp4").write_bytes(b"no")
     sides = {"AAA111aaaaa.mp4": 720, "garbage0000.mp4": None, "lowres00000.mp4": 576}
-    monkeypatch.setattr(download_cli, "_probe_short_side", lambda p: sides.get(p.name))
+    monkeypatch.setattr(
+        download_cli, "valid_resume_media",
+        lambda p, **kw: sides.get(p.name) is not None
+        and sides[p.name] >= kw["min_height"],
+    )
 
     done = collect_completed_ids(out, min_height=720)
 
@@ -35,7 +39,7 @@ def test_collect_completed_ids_recognizes_row_prefixed_names(tmp_path: Path, mon
     import download_cli
 
     (tmp_path / "0003_AbZ9o3oWYjo.mp4").write_bytes(b"x" * 2048)
-    monkeypatch.setattr(download_cli, "_probe_short_side", lambda p: 1080)
+    monkeypatch.setattr(download_cli, "valid_resume_media", lambda p, **kw: True)
 
     done = collect_completed_ids(tmp_path, min_height=720)
 
@@ -272,3 +276,231 @@ def test_keyboard_interrupt_returns_cancel_status_not_success(tmp_path, monkeypa
     monkeypatch.setattr(download_cli,'CompletionPool',InterruptedPool)
     assert download_cli.main([])==130
     assert '完成 success=' not in capsys.readouterr().out
+
+
+def test_cli_bot_cutoff_records_running_and_unstarted_jobs(tmp_path, monkeypatch):
+    """Cutoff must not silently lose outcomes from running or waiting jobs."""
+    import threading
+    import download_cli
+    from batch_io import OverviewStore
+
+    args = download_cli.parse_args([
+        "unused", "-o", str(tmp_path), "--workers", "2",
+        "--no-auto-recover", "--proxy-check-url", "",
+    ])
+    monkeypatch.setattr(download_cli, "parse_args", lambda argv: args)
+    jobs = [
+        download_cli.Job(f"https://example.com/{name}.mp4", "paste", i, tmp_path)
+        for i, name in enumerate(("bot", "running", "notstarted"), start=1)
+    ]
+    monkeypatch.setattr(download_cli, "_iter_sources", lambda *a: (jobs, []))
+    monkeypatch.setattr(download_cli, "collect_completed_files", lambda *a, **k: {})
+    monkeypatch.setattr(download_cli, "BOT_STREAK_LIMIT", 1)
+
+    class NoWaitPacer:
+        def __init__(self, *a): pass
+        def on_success(self): pass
+        def on_skip(self): pass
+        bot_pause_sec = 120
+        def slow_down(self): pass
+        def wait(self): pass
+
+    monkeypatch.setattr(download_cli, "AdaptivePacer", NoWaitPacer)
+    running_started = threading.Event()
+    allow_running_to_finish = threading.Event()
+    original_cancel_pending = download_cli.CompletionPool.cancel_pending
+
+    def release_running_then_cancel(self):
+        # Force the running job to complete only after the cutoff is observed.
+        allow_running_to_finish.set()
+        return original_cancel_pending(self)
+
+    monkeypatch.setattr(
+        download_cli.CompletionPool, "cancel_pending", release_running_then_cancel,
+    )
+    called = []
+
+    def fake_download(source, output_dir, *a, **kw):
+        called.append(source)
+        if source.endswith("/bot.mp4"):
+            assert running_started.wait(3)
+            return {
+                "status": "failed", "error_category": "BOT_VERIFICATION",
+                "error_message": "not a bot", "path": "",
+            }
+        running_started.set()
+        assert allow_running_to_finish.wait(3)
+        return {
+            "status": "success", "error_category": "SUCCESS",
+            "error_message": "", "path": str(tmp_path / "running.mp4"),
+        }
+
+    monkeypatch.setattr(download_cli, "_download_one", fake_download)
+    assert download_cli.main([]) == 1
+    rows = {row["video_id"]: row for row in OverviewStore(tmp_path).rows()}
+    assert len(rows) == 3
+    assert rows[jobs[0].media_id]["状态"] == "失败"
+    assert rows[jobs[1].media_id]["状态"] == "成功"
+    assert rows[jobs[2].media_id]["状态"] == "跳过"
+    assert len(called) == 2
+
+
+def test_cli_refuses_damaged_overview_before_download(tmp_path, monkeypatch):
+    import download_cli
+    from batch_io import OVERVIEW_NAME
+
+    original = b"bad,data\\nvalue\\n"
+    (tmp_path / OVERVIEW_NAME).write_bytes(original)
+    args = download_cli.parse_args([
+        "unused", "-o", str(tmp_path), "--proxy-check-url", "",
+    ])
+    monkeypatch.setattr(download_cli, "parse_args", lambda argv: args)
+    monkeypatch.setattr(
+        download_cli, "_iter_sources",
+        lambda *a: ([download_cli.Job(
+            "https://example.com/a.mp4", "paste", 1, tmp_path,
+        )], []),
+    )
+    monkeypatch.setattr(download_cli, "_download_one", lambda *a, **k: (
+        (_ for _ in ()).throw(AssertionError("download must not start"))
+    ))
+    assert download_cli.main([]) == 2
+    assert (tmp_path / OVERVIEW_NAME).read_bytes() == original
+
+
+def test_preview_does_not_create_output_log_or_cookie_snapshot(tmp_path, monkeypatch, capsys):
+    import json
+    import download_cli
+    output = tmp_path / "unused" / "out"
+    created = []
+
+    monkeypatch.setattr(download_cli, "dump_browser_cookies",
+                        lambda *a, **kw: created.append("cookies"))
+    monkeypatch.setattr(download_cli, "check_exit_ip",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("network check")))
+    code = download_cli.main([
+        "--dry-run", "-o", str(output), "--cookies-from-browser", "chrome",
+        "--proxy-check-url", "http://127.0.0.1:7897",
+        "https://youtu.be/dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ",
+    ])
+    assert code == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["total"] == 1  # pasted text parser already deduplicates
+    assert result["download"] == 1
+    assert result["reuse"] == 0
+    assert not output.exists()
+    assert not created
+
+
+def test_preview_classifies_valid_existing_and_corrupt_media(tmp_path, monkeypatch, capsys):
+    import json
+    import download_cli
+    from batch_io import OVERVIEW_NAME
+    out = tmp_path / "output"
+    paste = out / "paste"
+    paste.mkdir(parents=True)
+    (paste / "AAA111aaaaa.mp4").write_bytes(b"x" * 2048)
+    (paste / "BBB222bbbbb.mp4").write_bytes(b"x" * 2048)
+    monkeypatch.setattr(download_cli, "valid_resume_media",
+                        lambda path, **kw: path.name.startswith("AAA"))
+    result = download_cli.main([
+        "--dry-run", "-o", str(out), "AAA111aaaaa", "BBB222bbbbb",
+        "--proxy-check-url", "",
+    ])
+    assert result == 0
+    data = json.loads(capsys.readouterr().out)
+    assert {x["media_id"]: x["action"] for x in data["jobs"]} == {
+        "AAA111aaaaa": "reuse", "BBB222bbbbb": "download",
+    }
+    assert not (out / OVERVIEW_NAME).exists()
+
+
+def test_preview_refuses_bad_history_without_overwriting(tmp_path, capsys):
+    import download_cli
+    from batch_io import OVERVIEW_NAME
+    original = b"this,is,not,a,valid,overview"
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / OVERVIEW_NAME).write_bytes(original)
+    assert download_cli.main([
+        "--dry-run", "-o", str(out), "AAA111aaaaa",
+        "--proxy-check-url", "",
+    ]) == 2
+    assert (out / OVERVIEW_NAME).read_bytes() == original
+
+
+def test_cli_closes_log_when_run_raises(tmp_path, monkeypatch):
+    import logging
+    import pytest
+    import download_cli
+    from logger_utils import AppLogger
+
+    def boom(_args):
+        raise RuntimeError("network failure")
+
+    monkeypatch.setattr(download_cli, "_run", boom)
+    try:
+        with pytest.raises(RuntimeError, match="network failure"):
+            download_cli.main(["-o", str(tmp_path), "AAA111aaaaa"])
+        assert not any(
+            isinstance(handler, logging.FileHandler)
+            for handler in AppLogger.get_logger().handlers
+        )
+        (tmp_path / "youtube_downloader.log").unlink()
+    finally:
+        AppLogger.clear_handlers()
+
+
+def test_cli_dry_run_json_on_cp1252_stdout(tmp_path, monkeypatch):
+    import io
+    import json
+    import sys
+    import download_cli
+
+    target = io.BytesIO()
+    stream = io.TextIOWrapper(target, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stream)
+    assert download_cli.main([
+        "--dry-run", "-o", str(tmp_path / "out"), "AAA111aaaaa",
+    ]) == 0
+    parsed = json.loads(target.getvalue().decode("cp1252"))
+    assert parsed["download"] == 1
+
+
+def test_cli_pacer_bot_message_survives_windows_cp1252(tmp_path, monkeypatch):
+    """Real network E2E revealed a print() outside _print in pacing.py."""
+    import io
+    import sys
+    import download_cli
+    from pacing import AdaptivePacer
+
+    output_bytes = io.BytesIO()
+    errors_bytes = io.BytesIO()
+    stdout = io.TextIOWrapper(output_bytes, encoding="cp1252", errors="strict", write_through=True)
+    stderr = io.TextIOWrapper(errors_bytes, encoding="cp1252", errors="strict", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+
+    def fake_run(_args):
+        AdaptivePacer(2, 4, bot_pause_sec=0).on_bot_or_rate_limit()
+        print("下载失败", file=sys.stderr, flush=True)
+        return 1
+
+    monkeypatch.setattr(download_cli, "_run", fake_run)
+    assert download_cli.main(["-o", str(tmp_path), "AAA111aaaaa"]) == 1
+    assert r"\u89e6\u53d1" in output_bytes.getvalue().decode("cp1252")
+    assert r"\u4e0b\u8f7d" in errors_bytes.getvalue().decode("cp1252")
+
+
+def test_cli_stdio_config_is_safe_with_capture_stream(monkeypatch):
+    import io
+    import sys
+    import download_cli
+
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    download_cli._configure_cli_output_encoding()
+    download_cli._print("正常中文")
+    assert stdout.getvalue().strip() == "正常中文"

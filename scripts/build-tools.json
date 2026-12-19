@@ -1,9 +1,9 @@
 {
   "Windows": {
     "ffmpeg": {
-      "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-29-19-17/ffmpeg-N-128198-g37515cfd87-win64-gpl.zip",
-      "sha256": "ce2fb4d3b2b761417e4893aa1db0b063e4074f9eafb077966fd4d5ab81cedd02",
-      "version": "N-128198-g37515cfd87",
+      "url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-18-12-47/ffmpeg-N-130238-gbd505dec27-win64-gpl.zip",
+      "sha256": "053c0fc56bb5184ec3b19a689de628e89557b006759fe9ccf449f5e885ca7bc8",
+      "version": "N-130238-gbd505dec27",
       "binaries": ["ffmpeg.exe", "ffprobe.exe"]
     },
     "deno": {
@@ -14,7 +14,7 @@
     }
   },
   "macOS": {
-    "ffmpeg": {"provider": "homebrew", "formula_version": "9.0.2_1", "version": "9.0.2"},
+    "ffmpeg": {"provider": "homebrew", "formula_version": "9.1_1", "version": "9.1"},
     "deno": {
       "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip",
       "sha256": "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e",

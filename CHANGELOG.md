@@ -4,6 +4,55 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-19
+
+- GUI 增加稳定、均衡、高速三档，按平台错开启动。收到 429 后遵守 Retry-After，冷却后逐步恢复并发。
+- 普通公开视频在一次提取中完成格式选择，合并下载后媒体探测，减少大批量总览的重复读取。
+- CLI 保留并行、限速、预览和断点续传参数，停止因限流或验证自动轮换代理和刷新身份。旧版自动恢复参数仅用于兼容。
+- 包含此前草稿中的 Windows 输出编码、更新重启、总览损坏保护和续传校验修复。更新双平台 FFmpeg 构建版本。
+- 下载效果取决于网络与平台限制。使用说明见 [下载手册](https://github.com/Jqsfree/youtube_down/blob/v1.6.0/docs/usage.md)。
+
+## [1.5.2] - 2026-11-05
+
+> v1.5.1 已形成独立 Draft，但真实 Windows E2E 发现 `pacing.py` 直接 `print()` 时仍可能触发 CP1252 UnicodeEncodeError。不得修改既有 v1.5.1 标签或安装包。
+
+- CLI 入口统一配置 stdout/stderr 的不可表示字符回退行为，覆盖 `pacing.py` 等公共模块的直接输出，避免仅修复 CLI 自己的 `_print`。
+- 新增 Windows CP1252 环境下风控退避消息及 stderr 的离线回归，证明共享模块输出不会导致下载任务异常中断。
+- 真实 YouTube 下载仍受 GitHub runner 的 bot/限流影响；未获取真实成功媒体和续传证据前不公开发布。
+
+
+## [1.5.1] - 2026-11-05
+
+> v1.5.0 草稿在真实联网验收中暴露 Windows CP1252 CLI 输出异常；不得覆盖 v1.5.0 原标签或草稿。本补丁候选需重新构建验收。
+
+- 修复 Windows 非 UTF-8 控制台输出中文时的 `UnicodeEncodeError`：CLI 保留脱敏策略，对不可表示字符回退为反斜杠转义。
+- 结构化 `--dry-run` JSON 改为 ASCII-safe 输出，确保 Windows 旧控制台仍可读取和解析。
+- CLI 完成或发生异常时释放文件日志句柄，避免临时输出目录在 Windows 删除时发生文件占用。
+- 添加 Windows 兼容编码、日志生命周期及预览 JSON 的离线回归测试。
+- 限制：GitHub 公共 runner 可能因 YouTube bot/rate 风控无法完成联网下载验收；此时不能宣称真实下载已经通过。
+
+
+## [1.5.0] - 2026-11-05
+
+> 发布准备记录：此版本构建和原生安装验收以 GitHub Actions 和对应 Release 草稿为准；在草稿正式发布前，不视为已交付安装包。
+
+### 下载体验与恢复
+
+- CLI 新增 `--dry-run` JSON 下载计划，展示新下载与已有媒体复用，预览不创建输出目录或 Cookie 快照；播放列表展开可能联网。
+- CLI 续传媒体复用检查要求 ffprobe 返回有效正时长、正确音视频流与最低分辨率，防止只凭文件名/视频尺寸复用损坏文件；此项为轻量媒体探测，不是逐帧校验。
+
+### 文档（2026-11-05）
+
+- 重构 README 为安装/快速开始/版本边界的用户入口；新增使用手册、故障排查、开发验收、架构与 Markdown 规范；修正 BUILD/AGENTS 与当前实现不一致的说明。
+- 明确区分源码与已发布安装包、离线回归、联网元数据测试、真实视频 E2E 和原生安装验收。
+
+### 稳定性与工程修复
+
+- 修复总览损坏可能覆盖历史记录的问题；GUI/CLI 在总览不可读取时停止并提供可见错误（PR #6、#7）。
+- 修复 CLI 风控熔断时运行中/未开始任务的结果记录；显式定义 GUI/CLI 策略差异，增加 Qt 线程信号与独立真实下载验收入口（PR #7）。
+- 修复 Windows 子进程探测黑窗和 PyInstaller onefile 自更新重启环境；本次发布仍以原生安装验收为放行条件（PR #5）。
+
+
 ## [1.4.0] - 2026-10-30
 
 - 批量策略、活动队列和执行控制移入无 Qt 核心，worker 保留线程/信号适配；CLI/GUI 共用完成队列及执行基础，保留各自格式、Cookie 与退避策略。
@@ -112,3 +161,7 @@
 [1.3.0]: https://github.com/Jqsfree/youtube_down/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Jqsfree/youtube_down/compare/v1.1.6...v1.2.0
 [1.1.6]: https://github.com/Jqsfree/youtube_down/releases/tag/v1.1.6
+
+[1.5.0]: https://github.com/Jqsfree/youtube_down/compare/v1.4.0...v1.5.0
+[1.5.1]: https://github.com/Jqsfree/youtube_down/compare/v1.5.0...v1.5.1
+[1.5.2]: https://github.com/Jqsfree/youtube_down/compare/v1.5.1...v1.5.2
