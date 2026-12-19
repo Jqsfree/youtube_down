@@ -14,7 +14,7 @@
     }
   },
   "macOS": {
-    "ffmpeg": {"provider": "homebrew", "formula_version": "9.1", "version": "9.1"},
+    "ffmpeg": {"provider": "homebrew", "formula_version": "9.1_1", "version": "9.1"},
     "deno": {
       "url": "https://github.com/denoland/deno/releases/download/v2.9.8/deno-aarch64-apple-darwin.zip",
       "sha256": "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e",
