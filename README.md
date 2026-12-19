@@ -2,17 +2,17 @@
 
 基于 **yt-dlp + PySide6** 的本地桌面下载器，支持 YouTube、Bilibili、TikTok 的单条与批量媒体下载。提供图形界面（GUI）和命令行（CLI），下载结果保存在本机。
 
-> **版本说明（2026-12-19）**　最新**已发布安装包**为 [v1.4.0](https://github.com/Jqsfree/youtube_down/releases/tag/v1.4.0)。v1.5.0 至 v1.5.2 为草稿。源码 **v1.6.1** 尚未正式发布，安装包以 Releases 为准。
+> **版本说明（2026-12-19）**　最新**已发布安装包**为 [v1.6.1](https://github.com/Jqsfree/youtube_down/releases/tag/v1.6.1)。[双平台构建与升级演练](https://github.com/Jqsfree/youtube_down/actions/runs/50449784276)和 [MP4 下载与续传验收](https://github.com/Jqsfree/youtube_down/actions/runs/50449804626)均已通过。
 
 ## 下载与支持范围
 
 | 运行方式 | 平台 | 状态 |
 | --- | --- | --- |
-| [Windows x64 EXE](https://github.com/Jqsfree/youtube_down/releases/download/v1.4.0/YouTubeDownloader-Windows.exe) | Windows x64 | v1.4.0 正式包，内含 ffmpeg/ffprobe/deno |
-| [macOS ZIP](https://github.com/Jqsfree/youtube_down/releases/download/v1.4.0/YouTubeDownloader-macOS.zip) | Apple Silicon | v1.4.0 正式包，内含 ffmpeg/ffprobe/deno |
+| [Windows x64 EXE](https://github.com/Jqsfree/youtube_down/releases/download/v1.6.1/YouTubeDownloader-Windows.exe) | Windows x64 | v1.6.1 正式包，内含 ffmpeg/ffprobe/deno |
+| [macOS ZIP](https://github.com/Jqsfree/youtube_down/releases/download/v1.6.1/YouTubeDownloader-macOS.zip) | Apple Silicon | v1.6.1 正式包，内含 ffmpeg/ffprobe/deno |
 | 源码运行 | Python 3.12+，Windows/macOS；Linux 可尝试 | 需自行准备运行依赖及 ffmpeg/ffprobe；Linux 尚无正式安装包或本仓库原生交付验收 |
 
-完整发布资产与摘要见 [Releases](https://github.com/Jqsfree/youtube_down/releases)；校验文件为 [SHA256SUMS.txt](https://github.com/Jqsfree/youtube_down/releases/download/v1.4.0/SHA256SUMS.txt)。当前不提供 Intel Mac、Windows ARM 或 Linux 的对应正式安装包。macOS 包未经 Apple Developer ID 公证，首次打开可能需要通过系统安全设置手动允许。
+完整发布资产与摘要见 [Releases](https://github.com/Jqsfree/youtube_down/releases)；校验文件为 [SHA256SUMS.txt](https://github.com/Jqsfree/youtube_down/releases/download/v1.6.1/SHA256SUMS.txt)。当前不提供 Intel Mac、Windows ARM 或 Linux 的对应正式安装包。macOS 包未经 Apple Developer ID 公证，首次打开可能需要通过系统安全设置手动允许。
 
 ## 五分钟开始
 
@@ -40,7 +40,7 @@ uv run --no-sync python main.py
 | 能力 | 行为 |
 | --- | --- |
 | 输入 | 视频 URL/ID；CSV、TSV、TXT；递归导入文件夹；播放列表/频道 URL 展开 |
-| 批量执行 | [稳定、均衡、高速三档](docs/usage.md#批量下载模式)；支持 `--dry-run` JSON 预检；有效媒体复用、运行中追加任务（main 新功能未发布） |
+| 批量执行 | [稳定、均衡、高速三档](docs/usage.md#批量下载模式)；支持 `--dry-run` JSON 预检；有效媒体复用、运行中追加任务 |
 | 输出 | 按输入来源生成子目录，集中维护 `下载总览.csv` |
 | 媒体选项 | 视频清晰度、仅音频（m4a/mp3/opus）、字幕、元数据与封面 |
 | 权限与 Cookie | 默认不自动读取浏览器；GUI 按平台导入，CLI 显式授权 |
