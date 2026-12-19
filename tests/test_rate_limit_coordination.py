@@ -165,9 +165,9 @@ def test_gate_reduces_concurrency_then_recovers_gradually():
 
 
 def test_gate_retry_after_overrides_penalty():
-    gate = fast_gate()
+    gate = fast_gate(clock=lambda: 100.0)
     gate.hit("youtube", retry_after=0.3)
-    assert 0.2 < gate.cooldown_remaining("youtube") <= 0.3
+    assert gate.cooldown_remaining("youtube") == pytest.approx(0.3)
 
 
 def test_gate_admit_cancellable_during_cooldown():
