@@ -172,3 +172,18 @@ def test_frozen_archive_must_contain_extracted_modules(monkeypatch):
     del modules['cookies']
     with pytest.raises(ValueError, match='cookies'):
         build_tools.verify_runtime_modules(Path('app.exe'))
+
+
+def test_hosted_brew_uses_job_cache_and_rejects_old_revision(tmp_path, monkeypatch):
+    from scripts import build_tools
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("HOMEBREW_CACHE", "/stale")
+    monkeypatch.setattr(build_tools.platform, "machine", lambda: "arm64")
+    calls = []
+    monkeypatch.setattr(build_tools.subprocess, "run", lambda *a, **kw: calls.append(kw["env"]))
+    monkeypatch.setattr(build_tools, "output", lambda command: "ffmpeg 9.1")
+    with pytest.raises(ValueError, match="version drift"):
+        build_tools.install("macOS", {"ffmpeg": {"provider": "homebrew", "formula_version": "9.1_1"}})
+    assert calls[0]["HOMEBREW_CACHE"] == str(tmp_path / "ytdown-homebrew")
+    assert build_tools.os.environ["HOMEBREW_CACHE"] == "/stale"

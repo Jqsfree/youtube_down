@@ -6,6 +6,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import os
 from pathlib import Path
 import platform
 import shutil
@@ -54,7 +55,12 @@ def install(system: str, specs: dict) -> None:
         raise ValueError('macOS release requires Apple Silicon')
     for name, spec in specs.items():
         if spec.get('provider') == 'homebrew':
-            subprocess.run(['brew', 'install', 'ffmpeg'], check=True)
+            # Hosted runner images may carry stale formula metadata. Isolate the
+            # cache for this job without deleting or changing a user's local cache.
+            env = os.environ.copy()
+            if env.get('GITHUB_ACTIONS') == 'true':
+                env['HOMEBREW_CACHE'] = str(Path(env['RUNNER_TEMP']) / 'ytdown-homebrew')
+            subprocess.run(['brew', 'install', 'ffmpeg'], check=True, env=env)
             actual = output(['brew', 'list', '--versions', 'ffmpeg']).split()[1:]
             if actual != [spec['formula_version']]:
                 raise ValueError(f'Homebrew ffmpeg version drift: {actual}')

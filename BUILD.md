@@ -216,7 +216,7 @@ uv export --locked --no-dev --no-emit-project --no-header -o requirements.txt > 
 
 requirements.txt 是带哈希的运行依赖导出文件，不手工编辑。CI 重新导出并比较，避免与锁文件分叉。
 
-`scripts/build-tools.json` 固定 Windows FFmpeg、双平台 Deno 的归档 URL 和 SHA256；下载后先校验归档摘要，再只提取指定工具文件。macOS 沿用 Homebrew FFmpeg，要求版本精确为清单中的 `formula_version`，版本漂移时拒绝构建；记录已安装 Homebrew 配方信息。Homebrew 的传递依赖和 runner 镜像仍可能变化，本批不承诺字节一致重建，也不会静默放宽版本检查。
+`scripts/build-tools.json` 固定 Windows FFmpeg、双平台 Deno 的归档 URL 和 SHA256；下载后先校验归档摘要，再只提取指定工具文件。macOS 在 GitHub Actions 使用任务独立的 Homebrew 缓存安装 FFmpeg，要求版本精确为清单中的 `formula_version`，版本漂移时拒绝构建；记录已安装 Homebrew 配方信息。Homebrew 的传递依赖和 runner 镜像仍可能变化，本批不承诺字节一致重建，也不会静默放宽版本检查。
 
 工具安装在单元测试之后，避免本地二进制干扰工具解析测试。构建后从 Windows onefile 归档提取内嵌工具到临时目录运行；macOS 从 `.app` 中定位工具运行。Windows 核对内嵌工具与构建输入摘要一致；macOS 因 PyInstaller 会重写 Mach-O 路径并签名，改为验证 app 签名及工具实际版本/启动，同时分别记录输入和产物摘要。此处签名验证仅检查打包完整性，不代表已具备 Developer ID 公证。
 
