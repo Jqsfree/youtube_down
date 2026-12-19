@@ -33,7 +33,7 @@ def runner(tmp_path, ids=None, downloader=None, callbacks=None):
     from batch_runner import BatchRunner
     from types import SimpleNamespace
     result = BatchRunner(downloader or FakeDownloader(), ids or [], 'auto', tmp_path, callbacks=callbacks)
-    result._make_pacer = lambda: SimpleNamespace(on_success=lambda: None, on_skip=lambda: None, on_bot_or_rate_limit=lambda: None, wait=lambda: None)
+    result._make_pacer = lambda: SimpleNamespace(on_success=lambda: None, on_skip=lambda: None, on_bot_or_rate_limit=lambda **k: None, wait=lambda **k: None, delay_since=lambda *a, **k: 0.0)
     return result
 
 

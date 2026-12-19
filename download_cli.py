@@ -21,7 +21,6 @@ import socket
 import sys
 import threading
 import uuid
-import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,7 +59,7 @@ from private_files import private_directory
 from logger_utils import AppLogger, redact
 import batch_runner as batch_ops
 from batch_runner import CompletionPool, parallel_workers
-from pacing import AdaptivePacer
+from pacing import AdaptivePacer, DownloadProfile, PlatformGate
 
 def _print(*args, **kwargs) -> None:
     """Keep CLI output formatting while applying the shared credential policy."""
@@ -307,6 +306,7 @@ def _make_downloader(
 ) -> YoutubeDownloader:
     overrides = dict(BRUTAL_YDL_OPTS if brutal else NORMAL_YDL_OPTS)
     overrides["concurrent_fragment_downloads"] = max(1, fragment_workers)
+    overrides.update(retries=3, extractor_retries=2, fragment_retries=3)
     overrides.update(_pot_extractor_args(use_pot))
     overrides.update(extra_overrides or {})
     return YoutubeDownloader(
@@ -345,6 +345,7 @@ def _download_one(
     audio_only: bool = False,
     audio_format: str = "m4a",
     extra_overrides: dict[str, Any] | None = None,
+    gate: PlatformGate | None = None, stop=None,
 ) -> dict[str, str]:
     dl = _make_downloader(
         cookiefile, use_pot=use_pot, fragment_workers=fragment_workers, brutal=brutal,
@@ -352,7 +353,7 @@ def _download_one(
     )
     return batch_ops.download_direct_item(
         dl, video_id, output_dir, min_height, brutal=brutal, stem=stem,
-        audio_only=audio_only, audio_format=audio_format,
+        audio_only=audio_only, audio_format=audio_format, gate=gate, stop=stop,
     )
 
 
@@ -556,12 +557,12 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--brutal",
         action="store_true",
-        help="暴力模式：未指定时 workers/fragment-workers=8、更高重试与更短 sleep",
+        help="并行模式，未指定时 workers/fragment-workers=8",
     )
     parser.add_argument(
         "--no-auto-recover",
         action="store_true",
-        help="bot 后不自动换 Clash 节点、不自动重新导出 Cookie",
+        help="兼容旧命令，限流和验证后默认不换节点或身份",
     )
     parser.add_argument(
         "--clash-socket",
@@ -576,13 +577,13 @@ def parse_args(argv: Iterable[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--clash-group",
         default="飞鸟云",
-        help="要轮换的 Clash 策略组名",
+        help="兼容旧命令，已停用自动切换",
     )
     parser.add_argument(
         "--max-recoveries",
         type=int,
         default=8,
-        help="单次运行最多自动换节点/刷新 Cookie 次数",
+        help="兼容旧命令，已停用自动恢复",
     )
     return parser.parse_args(list(argv) if argv is not None else None)
 
@@ -664,7 +665,11 @@ def _run(args: argparse.Namespace) -> int:
         _print("没有可下载的视频", file=sys.stderr)
         return 2
 
-    overview = OverviewStore(output_dir)
+    try:
+        overview = OverviewStore(output_dir)
+    except OSError as exc:
+        _print(f"无法读取下载总览: {exc}", file=sys.stderr)
+        return 2
     skip_n = 0
     for dup in duplicates:
         # 总览键为 (来源, video_id)，重复行无法单独成行；只计数并提示
@@ -721,9 +726,10 @@ def _run(args: argparse.Namespace) -> int:
                 continue
         pending.append(job)
 
+    workers = parallel_workers(args.workers, browser_only=bool(args.cookies_from_browser and not args.cookies))
     _print(
         f"总计 {len(sources)}，已完成/跳过 {len(sources) - len(pending)}，"
-        f"待下载 {len(pending)}，workers={args.workers}，"
+        f"待下载 {len(pending)}，workers={workers}，"
         f"sleep={args.sleep_min}-{args.sleep_max}s，"
         f"fragments={args.fragment_workers}",
         flush=True,
@@ -749,23 +755,16 @@ def _run(args: argparse.Namespace) -> int:
 
     pacer = AdaptivePacer(args.sleep_min, args.sleep_max)
     ok = fail = 0
-    workers = parallel_workers(args.workers)
     pending_iter = iter(pending)
+    interval = (max(0, args.sleep_min), max(0, args.sleep_min, args.sleep_max))
+    profile = DownloadProfile(workers, workers, args.fragment_workers, interval) if workers > 1 else None
+    gate = PlatformGate(base_cooldown=10, max_cooldown=300, profile=profile)
     total = len(pending)
     done_n = 0
     bot_streak = 0
     stop_bot = False
     downloads_since_cookie_refresh = 0
     cookie_lock = threading.Lock()
-    use_browser_cookies = args.cookies is None and bool(args.cookies_from_browser)
-    clash = ClashClient(
-        unix_socket=args.clash_socket,
-        secret=args.clash_secret,
-        group=args.clash_group,
-    )
-    tried_nodes: set[str] = set()
-    recoveries = 0
-    auto_recover = not args.no_auto_recover
 
     def _maybe_refresh_cookies() -> None:
         nonlocal cookiefile, downloads_since_cookie_refresh
@@ -794,10 +793,10 @@ def _run(args: argparse.Namespace) -> int:
             use_pot=args.pot, fragment_workers=args.fragment_workers,
             brutal=args.brutal, stem=job.stem,
             audio_only=args.audio, audio_format=args.audio_format,
-            extra_overrides=ui_overrides,
+            extra_overrides=ui_overrides, gate=gate, stop=pool.stopping.is_set,
         )
 
-    def _submit(pool: ThreadPoolExecutor, inflight: dict) -> None:
+    def _submit(pool: CompletionPool) -> None:
         if stop_bot:
             return
         try:
@@ -810,7 +809,7 @@ def _run(args: argparse.Namespace) -> int:
         with CompletionPool(workers, pool_factory=ThreadPoolExecutor, completed=as_completed) as pool:
             inflight = pool.inflight
             for _ in range(workers):
-                _submit(pool, inflight)
+                _submit(pool)
             while inflight:
                 fut = next(pool.completed())
                 job = pool.pop(fut)
@@ -847,46 +846,10 @@ def _run(args: argparse.Namespace) -> int:
                     mark = "FAIL"
                     if is_bot or is_rate:
                         bot_streak += 1
-                        recovered = False
-                        if auto_recover and recoveries < args.max_recoveries:
-                            recoveries += 1
-                            new_node = ""
-                            try:
-                                new_node = clash.rotate(tried_nodes) or ""
-                                if new_node:
-                                    _print(f"bot 后切换 Clash 节点: {args.clash_group} -> {new_node}", flush=True)
-                            except Exception as exc:
-                                _print(f"Clash 换节点失败: {exc}", flush=True)
-                            recovered = bool(new_node)
-                            if use_browser_cookies:
-                                try:
-                                    with cookie_lock:
-                                        cookiefile = _resolve_cookiefile(
-                                            args, results_dir, force_refresh=True,
-                                        )
-                                        downloads_since_cookie_refresh = 0
-                                    recovered = recovered or cookiefile is not None
-                                except Exception as exc:
-                                    _print(f"bot 后 Cookie 刷新失败: {exc}", flush=True)
-                            ip, org = ("", "")
-                            if args.proxy_check_url:
-                                ip, org = check_exit_ip(args.proxy_check_url)
-                                if ip:
-                                    _print(f"换节点后出口: {ip} ({org})", flush=True)
-                                    warn_datacenter_ip(org)
-                            if recovered:
-                                bot_streak = 0
-                        if not recovered:
-                            pacer.on_bot_or_rate_limit()
-                            if use_browser_cookies and is_bot and not auto_recover:
-                                try:
-                                    with cookie_lock:
-                                        cookiefile = _resolve_cookiefile(
-                                            args, results_dir, force_refresh=True,
-                                        )
-                                        downloads_since_cookie_refresh = 0
-                                except Exception as exc:
-                                    _print(f"bot 后 Cookie 刷新失败: {exc}", flush=True)
+                        if is_bot:
+                            platform = batch_ops.BatchRunnerCore._platform_for_source(job.src)
+                            gate.hit(platform, retry_after=pacer.bot_pause_sec, bot=True)
+                        pacer.slow_down()
                     else:
                         bot_streak = 0
 
@@ -897,21 +860,44 @@ def _run(args: argparse.Namespace) -> int:
                 if bot_streak >= BOT_STREAK_LIMIT:
                     stop_bot = True
                     _print(
-                        "连续触发 YouTube 机器人验证/限流，已停止以免刷爆。"
-                        "请换住宅节点、更新 cookies.txt，过几分钟后重跑同一命令续传。",
+                        "连续触发机器人验证或限流，已停止。请稍后重跑同一命令续传。",
                         flush=True,
                     )
-                    pool.cancel_pending()
+                    pool.stopping.set()
+                    outstanding = list(inflight.items())
+                    skipped = pool.cancel_pending()
+                    for future, remaining in outstanding:
+                        if future.cancelled():
+                            continue
+                        try:
+                            row = future.result()
+                        except Exception as exc:
+                            row = _result(remaining.media_id, remaining.out_dir, "failed", "UNKNOWN", clean_error(exc))
+                        if row.get("error_category") == "CANCELLED":
+                            skipped.append(remaining)
+                            continue
+                        _record(remaining, row)
+                        ok += row["status"] == "success"
+                        fail += row["status"] == "failed"
+                        skip_n += row["status"] == "skipped"
+                    for remaining in [*skipped, *pending_iter]:
+                        _record(remaining, _result(
+                            remaining.media_id, remaining.out_dir, "skipped",
+                            "RATE_LIMIT" if is_rate else "BOT_VERIFICATION", "已停止，重跑可继续",
+                        ))
+                        skip_n += 1
                     break
 
-                _maybe_refresh_cookies()
-                pacer.wait()
-                _submit(pool, inflight)
+                if done_n + len(inflight) < total:
+                    _maybe_refresh_cookies()
+                    if workers == 1:
+                        pacer.wait()
+                    _submit(pool)
     except KeyboardInterrupt:
         _print("已中断，重跑同一命令可续传", flush=True)
         return 130
 
-    _print(f"完成 success={ok} failed={fail} skipped={skip_n} 总览={overview.path}", flush=True)
+    _print(f"完成 success={ok} failed={fail} skipped={skip_n} 限流={gate.rate_events} 重试={gate.retry_count} 总览={overview.path}", flush=True)
     return 0 if fail == 0 else 1
 
 

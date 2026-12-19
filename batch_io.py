@@ -174,26 +174,29 @@ class OverviewStore:
         self.root = root
         self.path = root / OVERVIEW_NAME
         self._lock = threading.Lock()
-        self._rows: dict[tuple[str, str], dict[str, str]] = {}
-        self._touched: set[tuple[str, str]] = set()
-        self._load()
-
-    def _load(self) -> None:
+        self._stamp = self._file_stamp()
         self._rows = self._read_rows(self.path)
+
+    def _file_stamp(self):
+        try:
+            st = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
     @staticmethod
     def _read_rows(path: Path) -> dict[tuple[str, str], dict[str, str]]:
         rows: dict[tuple[str, str], dict[str, str]] = {}
-        if not path.is_file():
-            return rows
         try:
             with open(path, "r", encoding="utf-8-sig", newline="") as f:
                 for row in csv.DictReader(f):
                     key = (row.get("来源文件", ""), row.get("video_id", ""))
                     if key[1]:
                         rows[key] = {k: row.get(k, "") or "" for k in OVERVIEW_FIELDS}
-        except (OSError, csv.Error, UnicodeDecodeError):
+        except FileNotFoundError:
             return {}
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise OSError(f"总览 CSV 无法读取，原文件已保留: {path}") from exc
         return rows
 
     def upsert(
@@ -217,7 +220,13 @@ class OverviewStore:
                 output_rel = out.resolve().relative_to(self.root.resolve()).as_posix()
             except ValueError:
                 output_rel = str(out)
-        with self._lock:
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._lock, _file_lock(self.path):
+            # Reuse only a snapshot of the same file. Another writer replaces it atomically.
+            stamp = self._file_stamp()
+            if stamp != self._stamp:
+                self._rows = self._read_rows(self.path)
+                self._stamp = stamp
             key = (source, media_id)
             old = self._rows.get(key, {})
             # 旧文件还在时，不因本次失败/跳过把已有的成功记录降级
@@ -238,30 +247,27 @@ class OverviewStore:
                 "输出文件": output_rel if status == "success" else "",
                 "更新时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
-            self._touched.add(key)
-            self._flush()
+            try:
+                self._flush()
+            except Exception:
+                if old:
+                    self._rows[key] = old
+                else:
+                    self._rows.pop(key, None)
+                raise
+            self._stamp = self._file_stamp()
 
     def _flush(self) -> None:
-        self.root.mkdir(parents=True, exist_ok=True)
-        with _file_lock(self.path):
-            # 重新读盘再合并：别的进程新增的行不会被本进程的旧快照抹掉
-            merged = self._read_rows(self.path)
-            for key in self._touched:
-                row = self._rows.get(key)
-                if row:
-                    merged[key] = row
-            rows = sorted(
-                merged.values(),
-                key=lambda r: (r["来源文件"], int(r["行号"]) if r["行号"].isdigit() else 0),
-            )
-            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
-            with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=OVERVIEW_FIELDS)
-                writer.writeheader()
-                writer.writerows(rows)
-            os.replace(tmp, self.path)
-            self._rows = merged
-            self._touched.clear()
+        rows = sorted(
+            self._rows.values(),
+            key=lambda r: (r["来源文件"], int(r["行号"]) if r["行号"].isdigit() else 0),
+        )
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.tmp")
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=OVERVIEW_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp, self.path)
 
     def status_of(self, source: str, media_id: str) -> str:
         row = self._rows.get((source, media_id))

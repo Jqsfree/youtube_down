@@ -132,3 +132,21 @@ def test_fatal_batch_failure_stops_following_groups_without_100(tmp_path, monkey
     assert not window._downloading
     assert window._batch_progress_bar.value()==37
     assert '写入失败' in window._status_label.text()
+
+
+def test_download_profile_legacy_and_roundtrip(tmp_path, monkeypatch):
+    first = _window(tmp_path, monkeypatch)
+    import gui
+    assert first._profile_combo.currentData() == "stable"
+    gui.settings().setValue("download/brutal", True)
+    first._restore_settings()
+    assert first._profile_combo.currentData() == "fast"
+    first._profile_combo.setCurrentIndex(first._profile_combo.findData("balanced"))
+    first._save_settings()
+    second = _window(tmp_path, monkeypatch)
+    assert second._profile_combo.currentData() == "balanced"
+    clone = second._downloader
+    clone.set_ydl_opt_overrides(second._collect_ydl_overrides())
+    opts = clone.clone_for_worker(brutal=True)._make_opts(use_cookies=False)
+    assert opts["concurrent_fragment_downloads"] == 4
+    assert opts["retries"] == 3

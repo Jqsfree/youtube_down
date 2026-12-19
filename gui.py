@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from pacing import PROFILES, PlatformGate
 from batch_io import (
     PASTE_SOURCE,
     InputFile,
@@ -505,11 +506,12 @@ class MainWindow(QMainWindow):
         opts.addWidget(self._output_input, stretch=1)
         opts.addWidget(self._browse_btn)
         opts.addSpacing(8)
-        self._brutal_checkbox = QCheckBox("暴力下载（8 线程）")
-        self._brutal_checkbox.setToolTip(
-            "更高重试、更短间隔、最多 8 条并行；可能加剧限流，建议配合 Cookie 文件"
-        )
-        opts.addWidget(self._brutal_checkbox)
+        self._profile_combo = QComboBox()
+        for key, label in (("stable", "稳定"), ("balanced", "均衡"), ("fast", "高速")):
+            profile = PROFILES[key]
+            self._profile_combo.addItem(f"{label}（{profile.initial}–{profile.maximum} 条）", key)
+        self._profile_combo.setToolTip("限制并行视频数，按平台错开启动，限流后自动降至单条")
+        opts.addWidget(self._profile_combo)
         input_layout.addLayout(opts)
 
         extras = QHBoxLayout()
@@ -663,7 +665,7 @@ class MainWindow(QMainWindow):
         s = settings()
         s.setValue("download/output_dir", self._output_input.text())
         s.setValue("download/quality_index", self._quality_combo.currentIndex())
-        s.setValue("download/brutal", self._brutal_checkbox.isChecked())
+        s.setValue("download/profile", self._profile_combo.currentData())
         s.setValue("download/audio_only", self._audio_checkbox.isChecked())
         s.setValue("download/audio_format", self._audio_format_combo.currentText())
         s.setValue("download/subs", self._subs_checkbox.isChecked())
@@ -684,7 +686,9 @@ class MainWindow(QMainWindow):
         self._quality_combo.setCurrentIndex(
             min(max(index, 0), self._quality_combo.count() - 1)
         )
-        self._brutal_checkbox.setChecked(bool(s.value("download/brutal", False, type=bool)))
+        legacy = "fast" if s.value("download/brutal", False, type=bool) else "stable"
+        profile = s.value("download/profile", legacy)
+        self._profile_combo.setCurrentIndex(max(0, self._profile_combo.findData(profile)))
         self._meta_checkbox.setChecked(bool(s.value("download/metadata", False, type=bool)))
         self._thumb_checkbox.setChecked(bool(s.value("download/thumbnail", False, type=bool)))
         self._impersonate_checkbox.setChecked(
@@ -1463,12 +1467,20 @@ class MainWindow(QMainWindow):
         self._downloader.set_ydl_opt_overrides(self._collect_ydl_overrides())
         self._downloader.set_impersonate(self._impersonate_checkbox.isChecked())
         self._output_dir = output_dir
-        brutal = self._brutal_checkbox.isChecked()
+        self._batch_started_at = time.monotonic()
+        self._profile_name = self._profile_combo.currentData()
+        self._batch_gate = PlatformGate(base_cooldown=30, max_cooldown=300,
+                                        profile=PROFILES[self._profile_name])
+        brutal = True
         self._last_brutal_mode = brutal
-        self._log(f"暴力下载={'开' if brutal else '关'}")
+        self._log(f"下载模式 {self._profile_combo.currentText()}")
         if not self._csv_queue and self._csv_ids:
             self._csv_queue = [("batch", list(self._csv_ids), None, {})]
-        self._overview = OverviewStore(output_dir)
+        try:
+            self._overview = OverviewStore(output_dir)
+        except OSError as exc:
+            QMessageBox.warning(self, "无法读取下载总览", str(exc))
+            return
         self._start_queue(AUTO_FORMAT_ID, output_dir, min_height, strict_quality, brutal)
 
     def _start_queue(
@@ -1525,6 +1537,8 @@ class MainWindow(QMainWindow):
             audio_only=self._last_audio_only,
             audio_format=self._last_audio_format,
         )
+        if brutal_mode and hasattr(self, "_batch_gate"):
+            self._worker.configure_profile(self._profile_name, self._batch_gate)
         self._worker.enable_live_queue()
         w = self._worker
         w.all_progress_changed.connect(self._on_batch_progress)
@@ -1605,7 +1619,7 @@ class MainWindow(QMainWindow):
         self._import_cookie_btn.setEnabled(not downloading)
         self._clear_cookie_btn.setEnabled(not downloading)
         self._reload_browser_cookie_btn.setEnabled(not downloading)
-        self._brutal_checkbox.setEnabled(not downloading)
+        self._profile_combo.setEnabled(not downloading)
         self._audio_checkbox.setEnabled(not downloading)
         self._audio_format_combo.setEnabled(not downloading)
         self._subs_checkbox.setEnabled(not downloading and not self._audio_checkbox.isChecked())
@@ -1639,7 +1653,7 @@ class MainWindow(QMainWindow):
 
     def _collect_ydl_overrides(self) -> dict[str, object]:
         """把界面开关翻译成 yt-dlp 选项（每次开始下载前调用）。"""
-        return build_extra_options(
+        options = build_extra_options(
             subtitles=(
                 self._subs_checkbox.isChecked()
                 and not self._audio_checkbox.isChecked()
@@ -1650,6 +1664,9 @@ class MainWindow(QMainWindow):
             proxy=self._proxy_input.text(),
             rate=self._rate_combo.currentText(),
         )
+        options.update(concurrent_fragment_downloads=PROFILES[self._profile_combo.currentData()].fragments,
+                       retries=3, extractor_retries=2, fragment_retries=3)
+        return options
 
     def _get_quality_settings(self) -> tuple[int, bool]:
         index = self._quality_combo.currentIndex()
@@ -1775,6 +1792,10 @@ class MainWindow(QMainWindow):
             self._set_downloading_ui(False)
             return
         self._batch_errors.clear()
+        if hasattr(self, "_batch_gate"):
+            elapsed = time.monotonic() - self._batch_started_at
+            self._log(f"累计耗时 {elapsed:.1f} 秒，限流 {self._batch_gate.rate_events} 次，"
+                      f"应用层重试 {self._batch_gate.retry_count} 次")
 
         if self._cancelled:
             self._queue_results.clear()
@@ -1835,8 +1856,13 @@ class MainWindow(QMainWindow):
 
     def _show_history(self) -> None:
         """只读展示当前输出目录的 下载总览.csv。"""
+        try:
+            overview = OverviewStore(Path(self._output_input.text()).expanduser())
+        except OSError as exc:
+            QMessageBox.warning(self, "无法读取下载总览", str(exc))
+            return
         rows = sorted(
-            OverviewStore(Path(self._output_input.text()).expanduser()).rows(),
+            overview.rows(),
             key=lambda r: (
                 r["来源文件"], int(r["行号"]) if r["行号"].isdigit() else 0,
             ),

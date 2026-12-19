@@ -1,6 +1,8 @@
 """Error categories and classification shared by GUI/CLI, without UI dependencies."""
 from __future__ import annotations
 import re
+import time
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
 import yt_dlp
 
@@ -93,11 +95,7 @@ def classify_error(exc: Exception) -> ErrorCategory:
     msg = str(exc).lower()
     if any(word in msg for word in _CATEGORY_RULES[0][2]):
         return ErrorCategory("CANCELLED", False, str(exc))
-    cause = exc
-    if isinstance(exc, yt_dlp.utils.DownloadError):
-        info = getattr(exc, "exc_info", None)
-        if isinstance(info, tuple) and len(info) >= 2 and isinstance(info[1], Exception):
-            cause = info[1]
+    cause = _http_cause(exc)
     status = (cause.code if isinstance(cause, HTTPError) else
               cause.status if isinstance(cause, EngineHTTPError) else None)
     if status == 429:
@@ -123,3 +121,40 @@ def is_brutal_retryable(category: ErrorCategory) -> bool:
     return category.code in {"NETWORK_ERROR", "RATE_LIMIT", "UNKNOWN"}
 
 
+def _http_cause(exc):
+    from urllib.error import HTTPError
+    from yt_dlp.networking.exceptions import HTTPError as EngineHTTPError
+
+    seen = set()
+    while isinstance(exc, Exception) and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (HTTPError, EngineHTTPError)):
+            return exc
+        info = getattr(exc, "exc_info", None)
+        nested = info[1] if isinstance(info, tuple) and len(info) > 1 else None
+        exc = nested or getattr(exc, "cause", None) or exc.__cause__ or exc.__context__
+    return None
+
+
+def retry_after_from_error(error: Exception | str) -> float | None:
+    """Prefer the HTTP response header, then try formatted engine errors."""
+    cause = _http_cause(error)
+    response = getattr(cause, "response", None)
+    headers = getattr(response, "headers", None) or getattr(cause, "headers", None) or {}
+    value = headers.get("Retry-After") or headers.get("retry-after")
+    if not value:
+        match = re.search(r"(?i)\bretry-after:\s*([^\r\n]+)", str(error))
+        if not match:
+            return None
+        value = match[1]
+    value = str(value).strip()
+    delay = re.match(r"^(\d{1,15})\b", value)
+    if delay:
+        return float(delay[1])
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is not None:
+            return max(0.0, date.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return None

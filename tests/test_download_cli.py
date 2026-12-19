@@ -228,7 +228,7 @@ def test_cli_cookie_session_cleans_up_on_exception(tmp_path, monkeypatch):
     assert not seen[0].exists()
 
 
-def test_no_cookie_failed_rotation_still_backs_off_and_stops(tmp_path, monkeypatch):
+def test_no_cookie_bot_cools_down_without_rotation_and_records_cutoff(tmp_path, monkeypatch):
     import download_cli
     args = download_cli.parse_args(["unused", "-o", str(tmp_path), "--workers", "1"])
     args.proxy_check_url = ""
@@ -237,13 +237,13 @@ def test_no_cookie_failed_rotation_still_backs_off_and_stops(tmp_path, monkeypat
             for n in range(download_cli.BOT_STREAK_LIMIT + 2)]
     monkeypatch.setattr(download_cli, "_iter_sources", lambda *a: (jobs, []))
     monkeypatch.setattr(download_cli, "collect_completed_files", lambda *a, **k: {})
-    monkeypatch.setattr(download_cli.ClashClient, "rotate", lambda *a: None)
+    def unexpected_rotation(*args):
+        raise AssertionError("automatic rotation is disabled")
+    monkeypatch.setattr(download_cli.ClashClient, "rotate", unexpected_rotation)
     backoffs = []
-    class Pacer:
-        def __init__(self, *args): pass
-        def on_bot_or_rate_limit(self): backoffs.append(True)
-        def wait(self): pass
-    monkeypatch.setattr(download_cli, "AdaptivePacer", Pacer)
+    monkeypatch.setattr(download_cli.PlatformGate, "hit",
+                        lambda self, platform, retry_after, bot: backoffs.append((retry_after, bot)))
+    monkeypatch.setattr(download_cli.AdaptivePacer, "wait", lambda self: None)
     downloads = []
     def fail(*args, **kwargs):
         downloads.append(args[0])
@@ -251,7 +251,10 @@ def test_no_cookie_failed_rotation_still_backs_off_and_stops(tmp_path, monkeypat
     monkeypatch.setattr(download_cli, "_download_one", fail)
     assert download_cli.main([]) == 1
     assert len(downloads) == download_cli.BOT_STREAK_LIMIT
-    assert len(backoffs) == download_cli.BOT_STREAK_LIMIT
+    assert backoffs == [(120.0, True)] * download_cli.BOT_STREAK_LIMIT
+    rows = list(download_cli.OverviewStore(tmp_path).rows())
+    assert len(rows) == len(jobs)
+    assert sum(r["状态"] == "跳过" for r in rows) == 2
 
 
 def test_keyboard_interrupt_returns_cancel_status_not_success(tmp_path, monkeypatch, capsys):
